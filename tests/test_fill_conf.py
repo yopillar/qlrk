@@ -557,3 +557,50 @@ def test_csv_accents_read_in_their_encoding(project: Project, tmp_path: Path) ->
         (project / "conf/schemas/produits.yml").read_text(encoding="utf-8")
     )
     assert "Libell\u00e9" in schema["columns"]
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("table is Feuil1", "table is Feuil2"),
+        ("table is [Feuil1]", "table is [Feuil2]"),
+        ("table is Ma Feuille", "table is 'Autre Feuille'"),
+        ("table is Feuil1$", "table is [Feuil2$]"),
+    ],
+    ids=["sans_crochets", "crochets", "espaces_guillemets", "dollar_xls"],
+)
+def test_excel_sheet_written_any_way(project: Project, first: str, second: str) -> None:
+    """La feuille de table is ... est reconnue quelle que soit son ecriture
+    (crochets ou non, espaces, guillemets, $ d'un .xls) : deux FROM du meme
+    fichier sur deux feuilles lisent chacun la vue de leur feuille."""
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("openpyxl")
+    names = [
+        s.split(" is ", 1)[1].strip("[]'\"$ ").rstrip("$") for s in (first, second)
+    ]
+    with pd.ExcelWriter(project / "data/input/ref.xlsx") as writer:
+        pd.DataFrame({"Code": [1]}).to_excel(writer, sheet_name=names[0], index=False)
+        pd.DataFrame({"Site": ["S1"]}).to_excel(
+            writer, sheet_name=names[1], index=False
+        )
+    (project / "script_qvd/ref.qvs").write_text(
+        f"A:\nLOAD Code FROM [lib://in/ref.xlsx] (ooxml, embedded labels, {first});\n"
+        "STORE A INTO [lib://out/a.qvd] (qvd);\n"
+        f"B:\nLOAD Site FROM [lib://in/ref.xlsx]\n(ooxml, embedded labels, {second});\n"
+        "STORE B INTO [lib://out/b.qvd] (qvd);\n"
+    )
+    project.run("prepare.py", "--collect", "script_qvd/ref.qvs")
+    project.run("fill_conf.py", "script_qvd/ref.qvs")
+    conf = yaml.safe_load((project / "conf/io.yml").read_text(encoding="utf-8"))
+    sheets = {e.get("options", {}).get("sheets") for e in conf["inputs"].values()}
+    assert set(names) <= sheets
+    project.run("prepare.py", "script_qvd/ref.qvs")
+    manifest = json.loads(
+        (project / "work/ref/manifest.json").read_text(encoding="utf-8")
+    )
+    columns = {
+        s["table"]: [c for v in s["views"].values() for c in (v.get("columns") or [])]
+        for s in manifest["sections"]
+        if s.get("views")
+    }
+    assert columns == {"A": ["Code"], "B": ["Site"]}
