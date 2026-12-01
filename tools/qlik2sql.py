@@ -409,6 +409,68 @@ STR_TYPES = ("string", "str", "text", "varchar", "char")
 NUM_TYPES = ("double", "float", "decimal", "bigint", "int", "integer", "smallint")
 
 
+# formats Qlik que la lecture d'une constante sait faire, en strptime
+QLIK_STRPTIME = {
+    "YYYY": "%Y",
+    "YY": "%y",
+    "MM": "%m",
+    "M": "%m",
+    "DD": "%d",
+    "D": "%d",
+    "hh": "%H",
+    "h": "%H",
+    "mm": "%M",
+    "ss": "%S",
+}
+
+
+def constant_date(text: str, fmt: str, with_time: bool) -> str | None:
+    """Date#('31/12/2024', 'DD/MM/YYYY') d'un texte ecrit dans le script : lu
+    a la traduction, il devient DATE'2024-12-31' (ou TIMESTAMP'...'), au
+    lieu d'etre relu par Spark a chaque ligne. Le separateur peut differer
+    de celui du format ('01-01-2025' pour DD/MM/YYYY).
+
+    Args:
+        text: le texte.
+        fmt: le format Qlik.
+        with_time: Timestamp# (horodatage) plutot que Date#.
+
+    Returns:
+        La date en SQL ; NULL si le texte ne suit pas le format ; None si
+        le format n'est pas de ceux qu'on sait lire ici (Spark le lira).
+    """
+    import datetime as dt
+
+    parts = re.findall(
+        r"YYYY|YY|MMMM|MMM|MM|M|DDDD|DDD|DD|D|hh|h|mm|ss|[^A-Za-z]+|[A-Za-z]+", fmt
+    )
+    if any(p.isalpha() and p not in QLIK_STRPTIME for p in parts):
+        return None  # MMM, TT, fff... : laisse a Spark
+    pattern = "".join(QLIK_STRPTIME.get(p, p) for p in parts)
+    loose = re.sub(r"[-./]", "/", pattern)
+    value = None
+    for candidate, txt in (
+        (pattern, text.strip()),
+        (loose, re.sub(r"[-./]", "/", text.strip())),
+    ):
+        try:
+            value = dt.datetime.strptime(txt, candidate)
+            break
+        except ValueError:
+            continue
+        except re.error:
+            return None  # format que strptime ne sait pas lire : Spark le lira
+    if value is None:
+        return (
+            TsSql("CAST(NULL AS TIMESTAMP)")
+            if with_time
+            else DateSql("CAST(NULL AS DATE)")
+        )
+    if with_time:
+        return TsSql(f"TIMESTAMP'{value:%Y-%m-%d %H:%M:%S}'")
+    return DateSql(f"DATE'{value:%Y-%m-%d}'")
+
+
 def text_to_timestamp(sql: str, fmt: str) -> str:
     """try_to_timestamp d'un texte, tolerant comme la lecture de Qlik : avec
     d/M/yyyy, "1/2/2024" se lit comme "01/02/2024", et une heure en trop est
@@ -1611,14 +1673,23 @@ def _translate_function(
         if k > 2 or fmt is None:
             raise Untranslatable(f"{name} sans format litteral")
         x = a[0]
+        constant = literal(raw[0]) if raw and len(raw[0]) == 1 else None
+        if constant is not None and raw[0][0][0] == "str":
+            # un texte ecrit dans le script : lu ici, une fois pour toutes
+            known = constant_date(constant, fmt, with_time=n == "timestamp#")
+            if known is not None:
+                return known
         if isinstance(x, DateSql) and not isinstance(x, GuessedTs):
             # Deja une date ou un horodatage : rien a lire. Le relire en
             # texte donnerait 2024-01-30, que le format dd/MM/yyyy ne lit pas.
             if n == "date#":
                 return x if not isinstance(x, TsSql) else f"CAST({x} AS DATE)"
             return x if isinstance(x, TsSql) else f"CAST({x} AS TIMESTAMP)"
-        ts = text_to_timestamp(x, qlik_format_to_spark(fmt))
-        if not isinstance(x, StrField):
+        is_text = isinstance(x, StrField) or (
+            constant is not None and raw[0][0][0] == "str"
+        )
+        ts = text_to_timestamp(StrField(x) if is_text else x, qlik_format_to_spark(fmt))
+        if not is_text:
             # type inconnu : un texte au format, ou deja une date
             ts = f"COALESCE({ts}, CAST({x} AS TIMESTAMP))"
         return f"CAST({ts} AS DATE)" if n == "date#" else ts

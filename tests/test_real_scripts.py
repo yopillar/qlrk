@@ -1050,3 +1050,27 @@ def test_date_interpretation_of_a_typed_column() -> None:
             assert sql == want, typ
         rows = spark.sql(f"SELECT {sql} FROM (SELECT {value} AS colA)").collect()
         assert str(rows[0][0]) == "2024-01-30", (typ, sql)
+
+
+@pytest.mark.spark
+def test_constant_date_read_at_translation() -> None:
+    """Date#('01-01-2025', 'DD/MM/YYYY') d'un texte ecrit dans le script est
+    lu a la traduction : DATE'2025-01-01', meme avec un autre separateur ;
+    une date impossible donne NULL ; un format en lettres reste a Spark."""
+    from check import get_parser
+    from qlik2sql import tidy_parens
+
+    spark = get_parser().spark
+    ctx = ExprCtx("", None, "DD/MM/YYYY", "DD/MM/YYYY hh:mm:ss")
+    cases = {
+        "Date(Date#('01-01-2025', 'DD/MM/YYYY'), 'DD/MM/YYYY')": "DATE'2025-01-01'",
+        "Date#('31/12/2024')": "DATE'2024-12-31'",
+        "Timestamp#('31/12/2024 10:05:00')": "TIMESTAMP'2024-12-31 10:05:00'",
+        "Date#('20241231', 'YYYYMMDD')": "DATE'2024-12-31'",
+        "Date#('31/02/2024', 'DD/MM/YYYY')": "CAST(NULL AS DATE)",
+    }
+    for text, want in cases.items():
+        assert tidy_parens(expr(text, ctx)) == want, text
+    sql = expr("Date#('janv 2024', 'MMM YYYY')", ctx)
+    assert "try_to_timestamp" in sql and "COALESCE" not in sql
+    spark.sql(f"SELECT {sql}").collect()
