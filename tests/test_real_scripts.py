@@ -1177,3 +1177,34 @@ def test_load_distinct_like_qlik(project: Project, load: str, expected: int) -> 
     project.run("prepare.py", "script_qvd/d.qvs")
     rows = run_sections(project / "work/d")["T"]
     assert len(rows) == expected, rows
+
+
+@pytest.mark.spark
+def test_date_text_with_any_separator() -> None:
+    """Un texte de date se lit avec le separateur du format ou un autre
+    (30-01-2024, 30.01.2024 pour DD/MM/YYYY) ; la lecture implicite se
+    replie sur l'ISO, quel que soit son separateur (2024/01/30). L'ordre
+    jour/mois reste celui du format : 01/30/2024 ne se lit pas."""
+    from check import get_parser
+
+    spark = get_parser().spark
+    ctx = ExprCtx("", None, "DD/MM/YYYY", "DD/MM/YYYY hh:mm:ss")
+    ctx.column_types = {"s": "string"}
+    expected = {
+        "30/01/2024": ("2024-01-30", "2024-01-30"),
+        "30-01-2024": ("2024-01-30", "2024-01-30"),
+        "30.01.2024": ("2024-01-30", "2024-01-30"),
+        "1/2/2024": ("2024-02-01", "2024-02-01"),
+        "2024-01-30": ("2024-01-30", None),
+        "2024/01/30": ("2024-01-30", None),
+        "01/30/2024": (None, None),
+        "20240130": (None, None),
+    }
+    implicit = expr("Date(s) + 0", ctx)
+    strict = expr("Date#(s)", ctx)
+    for value, want in expected.items():
+        row = spark.sql(
+            f"SELECT CAST({implicit} AS STRING), CAST({strict} AS STRING) "
+            f"FROM (SELECT '{value}' AS s)"
+        ).collect()[0]
+        assert (row[0], row[1]) == want, (value, implicit)

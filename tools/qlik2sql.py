@@ -499,7 +499,31 @@ def text_to_timestamp(sql: str, fmt: str) -> str:
     if " " not in fmt:
         # une date suivie d'une heure : on garde la date
         text = f"substring_index({text}, ' ', 1)"
+    # Separateur libre, comme pour une constante : 30-01-2024 et 30.01.2024
+    # se lisent comme 30/01/2024 avec un format en /. Seuls les trois
+    # nombres de tete sont touches, pas l'heure.
+    m = re.match(r"[dMy]+([-./])[dMy]+\1[dMy]+(?![A-Za-z])", fmt)
+    if m:
+        sep = m.group(1)
+        text = (
+            f"regexp_replace({text}, {sql_string(DATE_HEAD)}, "
+            f"{sql_string(f'$1{sep}$2{sep}$3')})"
+        )
     return f"try_to_timestamp({text}, {sql_string(lenient)})"
+
+
+# les trois nombres d'une date en tete du texte, quel que soit le separateur
+DATE_HEAD = r"^(\d{1,4})[-./](\d{1,2})[-./](\d{1,4})"
+# une date ISO, quel que soit le separateur : 2024/01/30, 2024.01.30
+ISO_HEAD = r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})"
+
+
+def iso_date(sql: str) -> str:
+    """Repli ISO d'un texte : 2024-01-30, mais aussi 2024/01/30 ou
+    2024.01.30, en date (NULL sinon)."""
+    return (
+        f"try_cast(regexp_replace({sql}, {sql_string(ISO_HEAD)}, '$1-$2-$3') AS DATE)"
+    )
 
 
 def parse_date(sql: str, ctx: ExprCtx) -> DateSql:
@@ -512,10 +536,9 @@ def parse_date(sql: str, ctx: ExprCtx) -> DateSql:
         except Untranslatable:
             fmt = None
     if not fmt or fmt == "yyyy-MM-dd":
-        return DateSql(f"try_cast({sql} AS DATE)")
+        return DateSql(iso_date(sql))
     return DateSql(
-        f"COALESCE(CAST({text_to_timestamp(sql, fmt)} AS DATE), "
-        f"try_cast({sql} AS DATE))"
+        f"COALESCE(CAST({text_to_timestamp(sql, fmt)} AS DATE), {iso_date(sql)})"
     )
 
 
