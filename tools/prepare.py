@@ -2019,19 +2019,16 @@ helper CTEs before them if needed (new names). Be concise.
    strings and the apostrophe disappears. Write "l'ete" (double quotes).
 8. Qlik booleans are -1 (true) and 0 (false): a condition used as a value is
    `CASE WHEN ... THEN -1 ELSE 0 END`.
-9. Every view and CTE carries the technical column `_qlik_order`
-   (array<bigint>, Qlik load order). Keep it in every CTE you write; use
-   `ORDER BY _qlik_order` for Peek, Previous, FirstValue, LastValue.
+9. Tables carry no load-order column. For Peek, Previous, RowNo,
+   FirstValue, LastValue, order with the ORDER BY of the Qlik LOAD; reading
+   a file view (`in_...`), `_qlik_order` is its read order; otherwise order
+   on the table columns.
 10. Wide tables: only the columns the Qlik code uses are listed. The others
    exist: keep them with `*` (or `alias.*`), never list or invent them.
 11. A prefix `x.col` must be a CTE, a view or an alias defined in the same
-   SELECT: never invent one such as `pos._qlik_order`. For an INLINE, number
-   the rows and build the array in the SELECT:
-   `SELECT c1, c2, array(CAST(__n AS BIGINT)) AS _qlik_order
-    FROM VALUES ('1', 'a', 0), ('2', 'b', 1) AS v(c1, c2, __n)`.
+   SELECT: never invent one.
 12. Never use `monotonically_increasing_id()`: Spark refuses it in an
-   aggregate or a join, and it renumbers rows. Take `_qlik_order` from the
-   source instead.
+   aggregate or a join, and it renumbers rows.
 
 # Draft query (to complete)
 Already translated CTEs are summarised by their columns (`...`): you can
@@ -2066,8 +2063,8 @@ If information is missing to translate an expression safely, answer
 - Native Spark SQL functions only (no UDF).
 - Qlik booleans are -1 (true) and 0 (false); any non-zero number is true.
 - A string with an apostrophe uses double quotes: "l'ete" (never '').
-- `_qlik_order` is the Qlik load order (array<bigint>): use it in
-  `OVER (ORDER BY ...)` for Peek, Previous, RowNo and running totals.
+- Peek, Previous, RowNo and running totals: `OVER (ORDER BY ...)` with the
+  load order given below.
 - Use only the columns listed for each expression, written exactly as
   listed: a name with a special character (#, space, dot...) keeps its
   backticks, e.g. `TST#TEST`. Types in parentheses come from conf/schema
@@ -2113,9 +2110,10 @@ def hole_block(h: dict) -> str:
         + (", inside a GROUP BY (aggregate)" if h.get("aggregate") else ""),
         f"Qlik: `{h['qlik']}`",
         f"Why the parser stopped: {h['reason']}",
-        f"Columns available{pre}: {cols}, _qlik_order",
-        f"Load order: ORDER BY {h.get('order_by') or '_qlik_order'}",
+        f"Columns available{pre}: {cols}",
     ]
+    if h.get("order_by"):
+        lines.append(f"Load order: ORDER BY {h['order_by']}")
     if h.get("hint"):
         lines.append(
             f"A previous, not yet verified, translation of this exact "

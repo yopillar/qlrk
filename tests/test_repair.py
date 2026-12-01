@@ -36,7 +36,7 @@ def test_star_except_on_a_view() -> None:
     section = {"views": {"in_t": {"columns": ["k", "a", "TST#B"]}}}
     sql = "WITH c AS (\n  SELECT * EXCEPT (a) FROM in_t\n)\nSELECT * FROM c"
     assert expand_star_except(sql, section, None) == (
-        "WITH c AS (\n  SELECT k, `TST#B`, _qlik_order FROM in_t\n)\nSELECT * FROM c"
+        "WITH c AS (\n  SELECT k, `TST#B` FROM in_t\n)\nSELECT * FROM c"
     )
 
 

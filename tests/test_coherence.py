@@ -127,11 +127,13 @@ def test_select_star_output_columns_checked_by_spark(
         project.run("prepare.py", f"script_qvd/{script}.qvs")
         res = project.run("check.py", f"work/{script}", "--parse", check=False)
         assert "colonnes de sortie absentes" not in res.stdout, res.stdout
-    # apres a.*, la liste finale revient : elle garde l'ordre attendu
-    joined = next((project / "work/jointure").glob("*_cdes/query.sql"))
-    assert "Ville,\n       _qlik_order\nFROM cdes_2" in joined.read_text(
+    # apres a.*, la liste finale revient : elle garde les colonnes attendues,
+    # dans l'ordre, et rien de l'ordre de chargement
+    joined = next((project / "work/jointure").glob("*_cdes/query.sql")).read_text(
         encoding="utf-8"
     )
+    assert "IdClient,\n       Ville\nFROM cdes_2" in joined
+    assert "_qlik_order" not in joined
     query = tmp_path / "query.sql"
     query.write_text("-- l.1 : T\nSELECT *\nFROM in_a\n", encoding="utf-8")
     section = {

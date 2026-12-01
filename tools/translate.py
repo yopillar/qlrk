@@ -258,8 +258,6 @@ def expand_star_except(sql: str, section: dict, parser: SparkChecker | None) -> 
         cols: list[str] | None = None
         if rel.lower() in views:
             cols = list(views[rel.lower()].get("columns") or []) or None
-            if cols and "_qlik_order" not in cols:
-                cols.append("_qlik_order")
         elif rel and parser is not None:
             # CTE de la requete : sa definition, puis SELECT * dessus
             d = re.search(r"\b" + re.escape(rel) + r"\s+AS\s*\(", hidden, re.I)

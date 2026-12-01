@@ -251,7 +251,10 @@ class SparkChecker:
                 for c in dict.fromkeys(v["columns"])
                 if c != "_qlik_order"
             ]
-            cols.append("CAST(NULL AS ARRAY<BIGINT>) AS _qlik_order")
+            # l'ordre de lecture, que read_input met sur la vue d'un fichier
+            # (pas sur celle d'une table)
+            if "table" not in v:
+                cols.append("CAST(NULL AS ARRAY<BIGINT>) AS _qlik_order")
             self.spark.sql(
                 f"SELECT {', '.join(cols)} WHERE false"
             ).createOrReplaceTempView(name)
@@ -585,9 +588,8 @@ def check_section(
     if re.search(r"\bmonotonically_increasing_id\s*\(", code_no_idents, re.I):
         errors.append(
             "monotonically_increasing_id() interdit : Spark le refuse dans un "
-            "agregat ou une jointure, et il renumerote les lignes. Reprendre "
-            "_qlik_order de la source ; pour un INLINE, numeroter les lignes du "
-            "VALUES (0, 1...) et faire array(CAST(__n AS BIGINT))"
+            "agregat ou une jointure, et il renumerote les lignes. Trier sur "
+            "l'ORDER BY du script, ou sur _qlik_order d'une vue de fichier"
         )
     bad = unknown_prefixes(code, allowed)
     if bad:

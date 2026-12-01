@@ -455,8 +455,8 @@ relit avec ce format.
   ajoutait (`CONCATENATE`) et tout `ApplyMap` qui s'en servait.
 - **Tout ce qui depend de l'ordre de chargement** : `RowNo`, `RecNo`,
   `Previous`, `Peek` (champ simple, ou `Peek('f', n, 'T')` sur une autre
-  table), `FirstValue`, `LastValue`, `NoOfRows`, et les mappings, qui gardent
-  la premiere valeur chargee comme Qlik.
+  table), `FirstValue`, `LastValue`, `NoOfRows`, et les mappings, avec
+  l'ordre decrit plus bas (L'ordre des lignes).
 - **`Exists(champ[, expr])` et `NOT Exists(...)`**, en
   `valeur IN (SELECT champ FROM ...)`, y compris le dedoublonnage quand le
   LOAD charge lui-meme le champ. Une valeur NULL n'existe jamais, comme
@@ -533,24 +533,23 @@ relit avec ce format.
 ### L'ordre des lignes
 
 Qlik traite les lignes dans l'ordre ou elles ont ete chargees ; Spark n'a
-pas d'ordre. Chaque table porte donc une colonne technique `_qlik_order`
-(`array<bigint>`) :
-- **a la lecture**, on la reprend si elle est deja dans le fichier, sinon on
-  numerote les lignes dans l'ordre de lecture, avant toute autre operation ;
-- **un `INLINE`** porte son numero de ligne en dur dans le `VALUES`. Les
-  requetes n'utilisent jamais `monotonically_increasing_id()` : Spark le
-  refuse dans un agregat ou une jointure, et il renumerote les lignes s'il
-  est recalcule ;
-- **ensuite**, elle suit les regles de Qlik : `ORDER BY` (a egalite, l'ordre
-  d'avant), `CONCATENATE` (les lignes ajoutees passent apres), `JOIN`
-  (l'ordre de la table de gauche, puis les lignes sans correspondance),
-  `GROUP BY` et `DISTINCT` (premiere occurrence) ;
-- **elle n'est pas ecrite dans les sorties.** Un script qui relit la sortie
-  d'un autre renumerote donc ses lignes dans l'ordre de lecture du fichier.
+pas d'ordre. Les tables n'en portent aucune trace : l'ordre ne change que
+les fonctions qui en dependent (`Peek`, `Previous`, `RowNo`, `RecNo`,
+`FirstValue`, `LastValue`, `FIRST n`, `NOT Exists` qui dedoublonne). Pour
+elles seules, on prend :
+- **l'`ORDER BY` du script**, s'il y en a un, en Spark pur ;
+- **sinon, pour un LOAD qui lit un fichier**, son ordre de lecture : le
+  socle le met dans la colonne `_qlik_order` de la vue du fichier (jamais
+  dans les sorties) ;
+- **sinon (apres un `RESIDENT`)**, un tri sur les colonnes de la table. Le
+  rapport le signale ("ORDRE NON GARANTI") : ajouter un `ORDER BY` au script
+  donne le meme resultat que Qlik.
 
-Pour des donnees converties depuis des QVD, le plus sur est d'y ajouter le
-numero de ligne d'origine dans une colonne `_qlik_order`. A defaut, l'ordre
-de lecture d'un fichier Parquet unique convient.
+`LOAD DISTINCT` est un `SELECT DISTINCT` ; concatene a une table, il
+dedoublonne toute la table obtenue, comme Qlik. Un mapping a cle en double
+garde la premiere valeur lue s'il lit un fichier, sinon la plus petite. Les
+requetes n'utilisent jamais `monotonically_increasing_id()` : Spark le
+refuse dans un agregat ou une jointure, et il renumerote les lignes.
 
 Avant toute ecriture Parquet, une colonne toujours nulle (`Null()` dans
 Qlik, de type `void` que Parquet refuse) est passee en `string`.
@@ -796,9 +795,8 @@ pyspark, ils sont sautes.
   completer a la main.
 - **L'ordre des lignes apres un `JOIN`** : Qlik ne le documente pas. La
   regle "la gauche, puis les lignes sans correspondance" reste a confirmer
-  sur de vrais exports, avec `verify.py --strict-order`. Comme
-  `_qlik_order` n'est pas ecrite dans les sorties, la comparaison ne
-  verifie pas l'ordre des lignes.
+  sur de vrais exports. Les tables ne portant pas l'ordre de chargement,
+  la comparaison ne verifie pas l'ordre des lignes.
 - **`FieldValue('F', RecNo())`** numerote les valeurs dans l'ordre trie,
   alors que Qlik suit l'ordre de chargement.
 - **`Date(x)` sur un nombre** (date Qlik en jours) n'est pas converti.

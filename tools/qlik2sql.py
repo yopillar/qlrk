@@ -30,7 +30,15 @@ if TYPE_CHECKING:
 # suivant recupere exactement le meme ordre. C'est un array<bigint>, compare
 # element par element. Ca permet a un CONCATENATE de mettre 0 devant les lignes
 # existantes et 1 devant les nouvelles, sans renumeroter toute la table.
-ORD = "_qlik_order"
+ORD = "_qlik_order"  # ordre de lecture d'un fichier, mis par read_input
+
+# Fonctions dont le resultat depend de l'ordre des lignes : seules elles ont
+# besoin d'un ordre (ORDER BY du script, sinon l'ordre de lecture du fichier)
+ORDER_DEPENDENT = re.compile(
+    r"\b(Peek|Previous|RowNo|RecNo|FirstValue|LastValue)\s*\("
+    r"|\bFIRST\s+\d+|\bNOT\s+Exists\s*\(",
+    re.I,
+)
 
 # Vue creee par read_input a cote de chaque entree <vue> : <vue>__file, une
 # ligne, file_time = date de modification du fichier (FileTime() de Qlik).
@@ -1970,8 +1978,9 @@ def _translate_function(
             raise Untranslatable(f"{name}() dans un WHERE")
         # ordre du LOAD ... ORDER BY s'il y en a un, sinon ordre de
         # chargement de la source
-        order = ctx.order_by or ORD
-        return f"row_number() OVER (ORDER BY {order})"
+        if not ctx.order_by:
+            raise Untranslatable(f"{name}() sans ordre connu")
+        return f"row_number() OVER (ORDER BY {ctx.order_by})"
     if n == "fieldvalue":
         need(2)
         if ctx.fieldvalue is None or literal(raw[0]) != ctx.fieldvalue:
@@ -2251,26 +2260,15 @@ def values_sql(header: list[str], data: list[list[str]]) -> str:
         return (
             "SELECT "
             + ", ".join(f"CAST(NULL AS STRING) AS {ident(h)}" for h in header)
-            + f", CAST(NULL AS ARRAY<BIGINT>) AS {ORD} WHERE false"
+            + " WHERE false"
         )
-    # L'ordre de chargement est ecrit en dur sur chaque ligne : on le connait
-    # deja. monotonically_increasing_id() ne convient pas : Spark le refuse
-    # dans un agregat ou une jointure, et peut le recalculer autrement.
-    # Juste un numero sur chaque ligne du VALUES, aucune fonction : l'array
-    # est construit dans le SELECT.
-    rows = ",\n  ".join(
-        "(" + ", ".join([sql_string(v) for v in r] + [str(k)]) + ")"
-        for k, r in enumerate(data)
-    )
+    rows = ",\n  ".join("(" + ", ".join(sql_string(v) for v in r) + ")" for r in data)
     cols = ", ".join(ident(h) for h in header)
     select = []
     for k, h in enumerate(header):
         t = inline_type([r[k] for r in data])
         select.append(f"CAST({ident(h)} AS {t}) AS {ident(h)}" if t else ident(h))
-    return (
-        f"SELECT {', '.join(select)}, array(CAST(__n AS BIGINT)) AS {ORD} "
-        f"FROM VALUES\n  {rows}\nAS t({cols}, __n)"
-    )
+    return f"SELECT {', '.join(select)}\nFROM VALUES\n  {rows}\nAS t({cols})"
 
 
 # ==========================================================================
@@ -2328,6 +2326,8 @@ class SectionTranslator:
         self.cur: dict[str, str] = {}  # table -> CTE courante
         self.cols: dict[str, list[str] | None] = {}
         self.notes: list[str] = []
+        self.needs_order = False  # le LOAD en cours a une fonction d'ordre
+        self.order_source = False  # et lit un fichier : ordre de lecture
         self.todos: list[str] = []
         self.holes: list[dict[str, Any]] = []  # expressions laissees au modele
         self.todo_code: list[str] = []  # code Qlik laisse au modele
@@ -2466,7 +2466,7 @@ class SectionTranslator:
             if {"join", "keep", "concatenate"} & inst.constructs
             else self.ctx.graph_schema(table)
         )
-        must = columns_text(cols, "\n".join(self.todo_code), ORD) if cols else ""
+        must = columns_text(cols, "\n".join(self.todo_code)) if cols else ""
         body = (
             f"-- TODO(model): l.{line} : {reason}\n"
             f"-- (code Qlik complet dans le prompt)\n"
@@ -2482,8 +2482,10 @@ class SectionTranslator:
         src_cols: list[str] | None,
         line: int,
         first: int | None,
+        top: bool = True,
     ) -> tuple[str, list[str] | None]:
-        """SELECT d'un LOAD de la pile, lu depuis src."""
+        """SELECT d'un LOAD de la pile, lu depuis src (top : le LOAD du
+        dessus de la pile)."""
         if seg.has_while and self.autogen_bottom != "while":
             raise Untranslatable("WHILE sur une table (IterNo par ligne)")
         txt = " ".join(e for e, _ in seg.fields) + " " + (seg.where or "")
@@ -2523,20 +2525,37 @@ class SectionTranslator:
             ectx.fieldvalue = self.autogen_field
         if self.autogen_bottom == "while":
             ectx.recno, ectx.rowno, ectx.iterno = "1", f"{pre}__iter", f"{pre}__iter"
-        # Ordre de chargement des lignes de la source. Cote Qlik, c'est l'ordre
-        # physique, ou l'ORDER BY du RESIDENT (et a egalite, l'ordre d'avant).
+        # Ordre des lignes, pour les seules fonctions qui en dependent (Peek,
+        # Previous, RowNo, FirstValue, FIRST n...) : l'ORDER BY du script ;
+        # sinon le numero de ligne d'un AUTOGENERATE, ou l'ordre de lecture
+        # d'un fichier ; sinon un tri sur les colonnes, signale.
         order_items = (
             [self.order_item(o, ectx) for o in split_top(seg.order_by)]
             if seg.order_by
             else []
         )
-        ectx.order_by = ", ".join(order_items + [ord_src])
+        if not order_items:
+            if self.autogen_bottom == "while":
+                order_items = [f"{pre}__iter"]
+            elif self.autogen_bottom:
+                order_items = [f"{pre}__recno"]
+            elif self.order_source:
+                order_items = [ord_src]
+            elif src_cols and self.needs_order:
+                order_items = [f"{pre}{ident(c)}" for c in src_cols]
+                self.current_inst.warnings.append(
+                    "ORDRE NON GARANTI : Qlik suit l'ordre de chargement, que "
+                    "Spark ne garde pas apres un RESIDENT. Tri sur les colonnes "
+                    "de la table : ajouter un ORDER BY au script pour un "
+                    "resultat identique a Qlik"
+                )
+        ectx.order_by = ", ".join(order_items) or None
         ectx.order_key = (
-            ord_src
-            if not order_items
+            None
+            if not order_items or any(i.endswith(" DESC") for i in order_items)
             else (
-                None
-                if any(i.endswith(" DESC") for i in order_items)
+                order_items[0].removesuffix(" ASC")
+                if len(order_items) == 1
                 else "array("
                 + ", ".join(
                     f"CAST({i.removesuffix(' ASC')} AS STRING)" for i in order_items
@@ -2566,7 +2585,7 @@ class SectionTranslator:
         star = any(e == "*" for e, _ in seg.fields)
         # L'ordre change (ORDER BY, GROUP BY, DISTINCT, dedoublonnage), il faut
         # donc le recalculer : on liste les colonnes au lieu de mettre "*".
-        reorder = bool(order_items or seg.group_by or seg.distinct)
+        reorder = bool(seg.order_by or seg.group_by or seg.distinct)
         fields = seg.fields
         if star and reorder:
             if src_cols is None:
@@ -2640,27 +2659,11 @@ class SectionTranslator:
             for g_ in (expr(g, ectx) for g in seg.group_by)
             if not re.fullmatch(r"-?\d+(\.\d+)?", g_.strip("() "))
         ]
-        if seg.group_by or ectx.aggregate_used:
-            # agregat, avec ou sans GROUP BY : on prend l'ordre de la 1re ligne
-            # agregee
-            select.append(f"min({ord_src}) AS {ORD}")
-        elif seg.distinct:
-            # DISTINCT : on garde la 1re occurrence. On ne groupe pas sur une
-            # constante, car dans un GROUP BY Spark un entier est un numero de
-            # colonne.
-            group_sql = [
-                v
-                for v in values
-                if not re.fullmatch(
-                    r"-?\d+(\.\d+)?|'[^']*'|\"[^\"]*\"|NULL", v.strip("() ")
-                )
-            ]
-            select.append(f"min({ord_src}) AS {ORD}")
-        elif order_items:
-            select.append(
-                f"array(row_number() OVER (ORDER BY {ectx.order_by})) AS {ORD}"
-            )
-        elif not star:
+        # DISTINCT : un SELECT DISTINCT (avec un agregat, le GROUP BY suffit)
+        select_distinct = seg.distinct and not (seg.group_by or ectx.aggregate_used)
+        if self.order_source and not top:
+            # LOAD empile sur un fichier : l'ordre de lecture monte au LOAD du
+            # dessus, qui en a besoin
             select.append(ord_src)
         source = src
         if self.dedup_field:
@@ -2675,14 +2678,14 @@ class SectionTranslator:
             key = self.dedup_field if q else f"{alias_}.{self.dedup_field}"
             source = (
                 f"(SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY "
-                f"{key} ORDER BY {alias_}.{ORD}) "
+                f"{key} ORDER BY {ectx.order_by or 1}) "
                 f"AS __rn\n  FROM {src} {alias_} WHERE "
                 f"{safe_where(where_sql)}) d "
                 f"WHERE __rn = 1)"
             )
             where_sql = None
         sql = (
-            "SELECT "
+            ("SELECT DISTINCT " if select_distinct else "SELECT ")
             + ",\n       ".join(select)
             + f"\nFROM {source}"
             + (f" {q}" if q else "")
@@ -2695,7 +2698,8 @@ class SectionTranslator:
             # un champ par ligne, alignes comme ceux du SELECT
             sql += "\nGROUP BY " + ",\n         ".join(group_sql)
         if first:
-            sql += f"\nORDER BY {ectx.order_by}\nLIMIT {first}"
+            order = f"\nORDER BY {ectx.order_by}" if ectx.order_by else ""
+            sql += f"{order}\nLIMIT {first}"
         return sql, out_cols
 
     def base_ectx(
@@ -2762,8 +2766,20 @@ class SectionTranslator:
                 order, offset = "", row
             else:
                 order, offset = " DESC", -row - 1
+            # Qlik lit la n-ieme ligne dans l'ordre de chargement, que Spark ne
+            # garde pas : tri sur les colonnes de la table (une seule ligne,
+            # comme un Min/Max, donne le meme resultat)
+            key = getattr(self.current_inst, "table_refs", {}).get(table, table)
+            cols = (
+                self.cols.get(src) if src in self.cols else self.ctx.table_columns(key)
+            )
+            sort = (
+                "\nORDER BY " + ", ".join(f"{ident(c)}{order}" for c in cols)
+                if cols
+                else ""
+            )
             body = (
-                f"SELECT {ident(field_name)}\nFROM {src}\nORDER BY {ORD}{order}\n"
+                f"SELECT {ident(field_name)}\nFROM {src}{sort}\n"
                 f"LIMIT 1{f' OFFSET {offset}' if offset else ''}"
             )
             base = "peek_" + view_name(field_name).lower()
@@ -2933,22 +2949,30 @@ class SectionTranslator:
             # une condition, pas une valeur : WHERE (x <> 'a'), et non le
             # CASE WHEN ... THEN -1 ELSE 0 END que Spark refuse en filtre
             where = " WHERE " + safe_where(cond(seg.where, ectx))
-        # Mapping avec agregat (Max, Sum... et GROUP BY) : on groupe, et la
-        # ligne garde l'ordre de sa premiere ligne source
-        order, group = ORD, ""
-        if seg.group_by or ectx.aggregate_used:
-            order = f"min({ORD})"
-            if seg.group_by:
-                group = " GROUP BY " + ",\n           ".join(
-                    expr(g, ectx) for g in seg.group_by
-                )
-        # cle en double : Qlik garde la premiere valeur chargee
+        group = ""
+        if seg.group_by:
+            group = " GROUP BY " + ",\n           ".join(
+                expr(g, ectx) for g in seg.group_by
+            )
         group_line = f"\n  {group.strip()}" if group else ""
         where_line = f"\n  {where.strip()}" if where else ""
+        # Cle en double : Qlik garde la premiere valeur chargee. Lu dans un
+        # fichier sans agregat, c'est l'ordre de lecture ; sinon, la plus
+        # petite valeur (identique a Qlik quand les cles sont uniques).
+        from_file = seg.source is not None and seg.source[0] == "file"
+        if from_file and not (seg.group_by or ectx.aggregate_used):
+            return (
+                "SELECT map_key, min_by(map_value, __o) AS map_value\n"
+                "FROM (\n"
+                f"  SELECT {k} AS map_key, {v} AS map_value, {ORD} AS __o\n"
+                f"  FROM {src}{where_line}\n"
+                ")\n"
+                "GROUP BY map_key"
+            ), src
         return (
-            "SELECT map_key, min_by(map_value, __o) AS map_value\n"
+            "SELECT map_key, min(map_value) AS map_value\n"
             "FROM (\n"
-            f"  SELECT {k} AS map_key, {v} AS map_value, {order} AS __o\n"
+            f"  SELECT {k} AS map_key, {v} AS map_value\n"
             f"  FROM {src}{where_line}{group_line}\n"
             ")\n"
             "GROUP BY map_key"
@@ -3011,8 +3035,7 @@ class SectionTranslator:
             # les numerote dans l'ordre trie, alors que Qlik suit l'ordre de
             # chargement.
             return (
-                f"(\n  SELECT __fv, __recno, array(CAST(__recno AS BIGINT)) "
-                f"AS {ORD} FROM (\n"
+                "(\n  SELECT __fv, __recno FROM (\n"
                 f"  SELECT __fv, row_number() OVER (ORDER BY __fv) AS "
                 f"__recno FROM (\n  SELECT DISTINCT __fv FROM (\n  {union}"
                 f"\n  )\n  )\n  )\n)"
@@ -3034,16 +3057,10 @@ class SectionTranslator:
             n = f"CAST({expr(arg, self.base_ectx())} AS INT)"
         self.autogen_bottom = "recno"
         if re.fullmatch(r"\d+", n):
-            return (
-                f"(SELECT CAST(id AS INT) AS __recno, array(id) AS {ORD} "
-                f"FROM range(1, {n} + 1))"
-            ), []
+            return (f"(SELECT CAST(id AS INT) AS __recno FROM range(1, {n} + 1))"), []
         # Borne calculee (variable LET, sous-requete) : range() veut une
         # constante, sequence() accepte une expression.
-        return (
-            f"(SELECT __recno, array(CAST(__recno AS BIGINT)) AS {ORD} FROM "
-            f"(SELECT explode(sequence(1, {n})) AS __recno))"
-        ), []
+        return (f"(SELECT explode(sequence(1, {n})) AS __recno)"), []
 
     def calendar_source(self, arg: str, seg: Segment) -> str | None:
         """Le calendrier de Qlik : AUTOGENERATE fin - debut + 1, avec
@@ -3088,9 +3105,10 @@ class SectionTranslator:
             seg.fields = [(day.sub("__jour", e), a_) for e, a_ in seg.fields]
             self.derived_types["__jour"] = "date"
             self.autogen_bottom = "recno"
+            if not any(re.search(r"\bRecNo\s*\(", e, re.I) for e, _ in seg.fields):
+                return f"(SELECT explode(sequence({first}, {last})) AS __jour)"
             return (
-                f"(SELECT __jour, __n + 1 AS __recno, "
-                f"array(CAST(__n + 1 AS BIGINT)) AS {ORD}\n"
+                f"(SELECT __jour, __n + 1 AS __recno\n"
                 f"  FROM (SELECT posexplode(sequence({first}, {last})) AS (__n, __jour)))"
             )
         return None
@@ -3130,7 +3148,7 @@ class SectionTranslator:
         return (
             f"(\n  -- WHILE Qlik : jusqu'a la premiere iteration fausse "
             f"(au plus {cap})\n"
-            f"  SELECT CAST(g.id AS INT) AS __iter, array(g.id) AS {ORD} "
+            f"  SELECT CAST(g.id AS INT) AS __iter "
             f"FROM range(1, {cap + 1}) g\n"
             f"  WHERE g.id < COALESCE((SELECT min(r.id) FROM range(1, "
             f"{cap + 1}) r\n                       WHERE NOT {c_inner}), "
@@ -3163,11 +3181,21 @@ class SectionTranslator:
             dst = (pm.group(2) or pm.group(1)).strip('[]"')
             cols_sql.append(ident(src) + ("" if src == dst else f" AS {ident(dst)}"))
             cols.append(dst)
-        return (f"(SELECT {', '.join(cols_sql)}, {ORD} FROM {view})", cols)
+        return (f"(SELECT {', '.join(cols_sql)} FROM {view})", cols)
 
     def load(self, inst: Inst, text: str, line: int) -> None:
         """LOAD, avec ses LOAD empiles, JOIN, KEEP ou CONCATENATE."""
         segs, sql_text, first = split_statement(text)
+        # Une fonction d'ordre (Peek, Previous, RowNo...) : sans ORDER BY, on
+        # prend l'ordre de lecture du fichier, si le LOAD lit un fichier
+        self.needs_order = bool(ORDER_DEPENDENT.search(text))
+        self.order_source = (
+            self.needs_order
+            and bool(segs)
+            and segs[-1].source is not None
+            and segs[-1].source[0] == "file"
+            and len(inst.sources) == 1
+        )
         self.current_inst = inst
         self.current_file = inst.sources[0] if len(inst.sources) == 1 else None
         self.current_fields = [f for sg in segs for f in sg.fields]
@@ -3190,7 +3218,7 @@ class SectionTranslator:
                     sub = segs_sql[-1]
                     src, cols = "(\n" + _indent(sub[0], 2) + "\n)", sub[1]
                 segs_sql.append(
-                    self.segment_sql(seg, src, cols, line, first if top else None)
+                    self.segment_sql(seg, src, cols, line, first if top else None, top)
                 )
                 # RecNo/IterNo d'un AUTOGENERATE n'existent que dans le segment
                 # le plus bas
@@ -3213,7 +3241,8 @@ class SectionTranslator:
             tmp = self.add(
                 f"{target}_added", sql, f"l.{line} : {kind} (lignes ajoutees)", columns
             )
-            self.concat(target, tmp, columns, line)
+            # LOAD DISTINCT concatene : Qlik dedoublonne toute la table obtenue
+            self.concat(target, tmp, columns, line, any(sg.distinct for sg in segs))
         else:
             self.add(target, sql, f"l.{line} : {kind}", columns)
 
@@ -3244,7 +3273,6 @@ class SectionTranslator:
         select = [ident(c) for c in keep] + [
             f"__attr AS {ident(attr)}",
             f"__data AS {ident(data)}",
-            f"concat({ORD}, array(CAST(__k AS BIGINT))) AS {ORD}",
         ]
         out = (
             f"SELECT {', '.join(select)}\nFROM (\n{_indent(sql, 2)}\n) x\n"
@@ -3318,12 +3346,6 @@ class SectionTranslator:
                 for c in left_cols
             ]
             select += added
-            # les lignes de gauche dans leur ordre, puis celles qui ne sont
-            # qu'a droite
-            select.append(
-                f"CASE WHEN a.{ORD} IS NULL THEN concat(array(1L), "
-                f"b.{ORD}) ELSE concat(array(0L), a.{ORD}) END AS {ORD}"
-            )
         cols = left_cols + [c for c in right_cols if c not in keys]
         if keys:
             on = " AND ".join(f"a.{ident(k)} = b.{ident(k)}" for k in keys)
@@ -3409,9 +3431,16 @@ class SectionTranslator:
             )
 
     def concat(
-        self, target: str, added: str, added_cols: list[str] | None, line: int
+        self,
+        target: str,
+        added: str,
+        added_cols: list[str] | None,
+        line: int,
+        distinct: bool = False,
     ) -> None:
-        """CONCATENATE : lignes de added ajoutees a target."""
+        """CONCATENATE : lignes de added ajoutees a target. Avec un LOAD
+        DISTINCT, Qlik dedoublonne toute la table obtenue, lignes deja chargees
+        comprises."""
         base = self.cur[target]
         base_cols = self.cols[base]
         if base_cols is None or added_cols is None:
@@ -3423,14 +3452,15 @@ class SectionTranslator:
         def side(have: list[str], part: int) -> str:
             """Colonnes d'un cote de l'UNION, NULL pour celles qui manquent."""
             return ", ".join(
-                [ident(c) if c in have else f"NULL AS {ident(c)}" for c in cols]
-                + [f"concat(array({part}L), {ORD}) AS {ORD}"]
+                ident(c) if c in have else f"NULL AS {ident(c)}" for c in cols
             )
 
         sql = (
             f"SELECT {side(base_cols, 0)} FROM {base}\nUNION ALL\n"
             f"SELECT {side(added_cols, 1)} FROM {added}"
         )
+        if distinct:
+            sql = f"SELECT DISTINCT *\nFROM (\n{_indent(sql, 2)}\n)"
         self.add(
             target,
             sql,
@@ -3493,8 +3523,7 @@ class SectionTranslator:
             keep = [c for c in known if c not in inst.fields]
             self.add(
                 t,
-                f"SELECT {', '.join([ident(c) for c in keep] + [ORD])} "
-                f"FROM {self.cur[t]}",
+                f"SELECT {', '.join(ident(c) for c in keep)} FROM {self.cur[t]}",
                 f"l.{line} : DROP FIELD {', '.join(inst.fields)}",
                 keep,
             )
@@ -3521,7 +3550,7 @@ class SectionTranslator:
             ]
             self.add(
                 t,
-                f"SELECT {', '.join(select + [ORD])} FROM {self.cur[t]}",
+                f"SELECT {', '.join(select)} FROM {self.cur[t]}",
                 f"l.{line} : RENAME FIELD "
                 + ", ".join(f"{a} TO {b}" for a, b in inst.renames),
                 [names.get(c, c) for c in known],
@@ -3557,7 +3586,7 @@ class SectionTranslator:
             if condensed and c not in todo:
                 if c.name in read:
                     known = (
-                        columns_text(c.columns, todo_text, ORD)
+                        columns_text(c.columns, todo_text)
                         if c.columns is not None
                         else "unknown (see the Qlik code)"
                     )
@@ -3586,14 +3615,10 @@ class SectionTranslator:
         )
         if cols:
             cols = list(dict.fromkeys(cols))
-        sel = (
-            ",\n       ".join([ident(c) for c in cols] + [ORD])
-            if cols and not exact
-            else "*"
-        )
+        sel = ",\n       ".join(ident(c) for c in cols) if cols and not exact else "*"
         if condensed and cols and len(cols) > FEW_COLUMNS:
             # le SELECT final est ecrit par l'outil, pas par le modele
-            sel = f"...  -- {len(cols)} columns + {ORD}, listed by the tool"
+            sel = f"...  -- {len(cols)} columns, listed by the tool"
         # une ligne vide entre la derniere CTE et la requete finale
         out.append(f"\nSELECT {sel}\nFROM {final}")
         return "\n".join(out) + "\n", cols

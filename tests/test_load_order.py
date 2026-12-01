@@ -1,4 +1,4 @@
-"""Ordre de chargement (_qlik_order) sans monotonically_increasing_id()."""
+"""Ordre des lignes sans monotonically_increasing_id()."""
 
 from pathlib import Path
 
@@ -6,16 +6,14 @@ from check import check_section
 from qlik2sql import inline_type, values_sql
 
 
-def test_inline_order_written_on_each_row() -> None:
-    """Un INLINE porte son numero de ligne en dur, sans fonction dans VALUES."""
+def test_inline_is_a_plain_values() -> None:
+    """Un INLINE est un simple VALUES : ses colonnes typees, rien de l'ordre
+    de chargement."""
     sql = values_sql(["Code", "Lib"], [["1", "Un"], ["2", "Deux"]])
-    assert "monotonically_increasing_id" not in sql
-    assert "('1', 'Un', 0)" in sql and "('2', 'Deux', 1)" in sql
-    assert sql.startswith(
-        "SELECT CAST(Code AS BIGINT) AS Code, Lib, "
-        "array(CAST(__n AS BIGINT)) AS _qlik_order"
+    assert sql == (
+        "SELECT CAST(Code AS BIGINT) AS Code, Lib\nFROM VALUES\n"
+        "  ('1', 'Un'),\n  ('2', 'Deux')\nAS t(Code, Lib)"
     )
-    assert sql.endswith("AS t(Code, Lib, __n)")
 
 
 def test_inline_numbers_are_typed() -> None:

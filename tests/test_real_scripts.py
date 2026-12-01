@@ -973,8 +973,11 @@ def test_calendar_and_peek_in_spark_style(project: Project) -> None:
     project.run("prepare.py", "script_qvd/calendrier")
     work = project / "work/calendrier"
     sql = next(work.glob("*_calendrier/query.sql")).read_text(encoding="utf-8")
-    assert "posexplode(sequence((SELECT MinDate FROM peek_mindate)" in sql
-    assert sql.count("ORDER BY _qlik_order\n  LIMIT 1") == 2
+    # sans RecNo() dans les champs, une simple suite de jours
+    assert "explode(sequence((SELECT MinDate FROM peek_mindate)" in sql
+    # chaque Peek trie sur les colonnes de Bornes (une seule ligne ici)
+    assert sql.count("ORDER BY MinDate, MaxDate\n  LIMIT 1") == 2
+    assert "_qlik_order" not in sql and "__recno" not in sql
     assert "RecNo" not in sql and "__jour AS Jour" in sql
     # une ligne vide entre la derniere CTE et la requete finale
     assert sql.rstrip().endswith(")\n\nSELECT *\nFROM calendrier_1")
@@ -1074,3 +1077,103 @@ def test_constant_date_read_at_translation() -> None:
     sql = expr("Date#('janv 2024', 'MMM YYYY')", ctx)
     assert "try_to_timestamp" in sql and "COALESCE" not in sql
     spark.sql(f"SELECT {sql}").collect()
+
+
+ORDER_SRC = "Src:\nLOAD * INLINE [\nId, M\n3, 5\n1, 10\n2, 20\n];\n"
+
+
+@pytest.mark.spark
+def test_order_functions_without_load_order_column(project: Project) -> None:
+    """Plus de _qlik_order dans les tables. Previous suit l'ORDER BY du
+    script ; sans ORDER BY apres un RESIDENT, un tri sur les colonnes, et
+    le rapport le signale ; sur un fichier lu directement, l'ordre de lecture
+    du fichier, qui ne sort pas de la table."""
+    (project / "script_qvd/ordre.qvs").write_text(
+        ORDER_SRC + "Trie:\nNoConcatenate LOAD Id, Previous(M) AS PrevM RESIDENT Src "
+        "ORDER BY Id;\nSTORE Trie INTO [lib://o/trie.qvd] (qvd);\n"
+        "Libre:\nNoConcatenate LOAD Id, Previous(M) AS PrevM RESIDENT Src;\n"
+        "STORE Libre INTO [lib://o/libre.qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    (project / "script_qvd/lu.qvs").write_text(
+        "Lu:\nLOAD Site, Montant, Previous(Montant) AS PrevM FROM "
+        "[lib://data/ventes.csv] (txt, utf8, embedded labels, delimiter is ',');\n"
+        "STORE Lu INTO [lib://o/lu.qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    sql: dict[str, str] = {}
+    notes = ""
+    for script in ("ordre", "lu"):
+        project.run("prepare.py", f"script_qvd/{script}.qvs")
+        work = project / "work" / script
+        manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+        notes += " ".join(manifest["notes"])
+        for s in manifest["sections"]:
+            if s["status"] != "skip":
+                sql[s["table"]] = (work / s["id"] / "query.sql").read_text(
+                    encoding="utf-8"
+                )
+    assert "lag(M, 1) OVER (ORDER BY Id)" in sql["Trie"]
+    assert "lag(M, 1) OVER (ORDER BY Id, M)" in sql["Libre"]
+    assert "lag(Montant, 1) OVER (ORDER BY _qlik_order)" in sql["Lu"]
+    # l'ordre de lecture du fichier sert au calcul, jamais en sortie
+    for table in ("Src", "Trie", "Libre"):
+        assert "_qlik_order" not in sql[table], table
+    assert "_qlik_order" not in sql["Lu"].split("\nSELECT")[-1]
+    assert "ORDRE NON GARANTI" in notes
+    tables = run_sections(project / "work/ordre")
+    # Qlik, trie sur Id : 1 (rien avant), 2 (apres 1 : 10), 3 (apres 2 : 20)
+    assert tables["Trie"] == [(1, None), (2, 10), (3, 20)]
+
+
+DISTINCT_SRC = "Src:\nLOAD * INLINE [\nA, B, C\n1, x, a\n1, x, b\n2, y, c\n];\n"
+
+
+@pytest.mark.spark
+@pytest.mark.parametrize(
+    "load, expected",
+    [
+        ("T:\nNoConcatenate LOAD DISTINCT A, B RESIDENT Src;\n", 2),
+        ("T:\nNoConcatenate LOAD DISTINCT A, B;\nLOAD A, B RESIDENT Src;\n", 2),
+        ("T:\nNoConcatenate LOAD A, B;\nLOAD DISTINCT A, B RESIDENT Src;\n", 2),
+        ("T:\nLOAD DISTINCT * INLINE [\nA, B\n1, x\n1, x\n2, y\n];\n", 2),
+        # LOAD DISTINCT concatene : toute la table est dedoublonnee
+        (
+            "T:\nNoConcatenate LOAD A, B RESIDENT Src;\n"
+            "Concatenate (T) LOAD DISTINCT A, B RESIDENT Src;\n",
+            2,
+        ),
+        # concatenation automatique (memes champs que T) avec DISTINCT
+        (
+            "T:\nNoConcatenate LOAD A, B RESIDENT Src;\n"
+            "T2:\nLOAD DISTINCT A, B RESIDENT Src;\n",
+            2,
+        ),
+        # sans DISTINCT, les doublons restent
+        (
+            "T:\nNoConcatenate LOAD A, B RESIDENT Src;\n"
+            "Concatenate (T) LOAD A, B RESIDENT Src;\n",
+            6,
+        ),
+    ],
+    ids=[
+        "simple",
+        "empile_haut",
+        "empile_bas",
+        "inline",
+        "concatenate",
+        "auto_concatenation",
+        "sans_distinct",
+    ],
+)
+def test_load_distinct_like_qlik(project: Project, load: str, expected: int) -> None:
+    """LOAD DISTINCT ne garde qu'une ligne par valeur (SELECT DISTINCT) ;
+    concatene a une table (CONCATENATE ou automatique), il dedoublonne toute
+    la table obtenue, lignes deja chargees comprises, comme Qlik."""
+    (project / "script_qvd/d.qvs").write_text(
+        DISTINCT_SRC + load + "STORE T INTO [lib://o/t.qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    project.run("prepare.py", "script_qvd/d.qvs")
+    rows = run_sections(project / "work/d")["T"]
+    assert len(rows) == expected, rows
