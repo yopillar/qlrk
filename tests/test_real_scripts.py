@@ -1025,3 +1025,28 @@ def test_pretty_sql_layout_same_result() -> None:
     assert "\n  AND (Code IS NULL OR Code <> 'Z')\n  AND a < 10" in after
     got = [spark.sql(q).collect() for q in (before, after)]
     assert got[0] == got[1]
+
+
+@pytest.mark.spark
+def test_date_interpretation_of_a_typed_column() -> None:
+    """Date#(colA, fmt) sur une colonne deja date ou horodatage : un simple
+    CAST, sans relire de texte (relu, 2024-01-30 ne suit pas dd/MM/yyyy et
+    donnait NULL). Sur un texte, la lecture au format reste."""
+    from check import get_parser
+    from qlik2sql import tidy_parens
+
+    spark = get_parser().spark
+    cases = [
+        ("date", "DATE'2024-01-30'", "colA"),
+        ("timestamp", "TIMESTAMP'2024-01-30 15:45:00'", "CAST(colA AS DATE)"),
+        ("string", "'30/01/2024 15:45:00'", None),
+        (None, "TIMESTAMP'2024-01-30 15:45:00'", None),
+    ]
+    for typ, value, want in cases:
+        ctx = ExprCtx("", None, "DD/MM/YYYY", "DD/MM/YYYY hh:mm:ss")
+        ctx.column_types = {"colA": typ} if typ else {}
+        sql = tidy_parens(expr("Date#(colA, 'DD/MM/YYYY hh:mm:ss')", ctx))
+        if want:
+            assert sql == want, typ
+        rows = spark.sql(f"SELECT {sql} FROM (SELECT {value} AS colA)").collect()
+        assert str(rows[0][0]) == "2024-01-30", (typ, sql)

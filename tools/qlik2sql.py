@@ -1610,7 +1610,17 @@ def _translate_function(
         )
         if k > 2 or fmt is None:
             raise Untranslatable(f"{name} sans format litteral")
-        ts = text_to_timestamp(a[0], qlik_format_to_spark(fmt))
+        x = a[0]
+        if isinstance(x, DateSql) and not isinstance(x, GuessedTs):
+            # Deja une date ou un horodatage : rien a lire. Le relire en
+            # texte donnerait 2024-01-30, que le format dd/MM/yyyy ne lit pas.
+            if n == "date#":
+                return x if not isinstance(x, TsSql) else f"CAST({x} AS DATE)"
+            return x if isinstance(x, TsSql) else f"CAST({x} AS TIMESTAMP)"
+        ts = text_to_timestamp(x, qlik_format_to_spark(fmt))
+        if not isinstance(x, StrField):
+            # type inconnu : un texte au format, ou deja une date
+            ts = f"COALESCE({ts}, CAST({x} AS TIMESTAMP))"
         return f"CAST({ts} AS DATE)" if n == "date#" else ts
     if n == "date":
         need(1, 2)
