@@ -793,10 +793,8 @@ pyspark, ils sont sautes.
   jointure ou `WHERE` (le dialecte depend de la base).
 - **`QUALIFY`, `NullAsValue`, `SET NullInterpret/NullValue`** : signales, a
   completer a la main.
-- **L'ordre des lignes apres un `JOIN`** : Qlik ne le documente pas. La
-  regle "la gauche, puis les lignes sans correspondance" reste a confirmer
-  sur de vrais exports. Les tables ne portant pas l'ordre de chargement,
-  la comparaison ne verifie pas l'ordre des lignes.
+- **L'ordre des lignes des sorties** n'est pas compare : Spark n'en a pas,
+  la comparaison porte sur le contenu, doublons compris.
 - **`FieldValue('F', RecNo())`** numerote les valeurs dans l'ordre trie,
   alors que Qlik suit l'ordre de chargement.
 - **`Date(x)` sur un nombre** (date Qlik en jours) n'est pas converti.

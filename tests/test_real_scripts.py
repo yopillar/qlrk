@@ -149,7 +149,7 @@ def run_sections(workdir: Path) -> dict[str, list[tuple]]:
     en vue comme le fait le job.
 
     Returns:
-        Les lignes de chaque table livree, sans _qlik_order, triees.
+        Les lignes de chaque table livree, triees.
     """
     from check import get_parser
 
@@ -161,7 +161,7 @@ def run_sections(workdir: Path) -> dict[str, list[tuple]]:
             continue
         df = spark.sql((workdir / sec["id"] / "query.sql").read_text(encoding="utf-8"))
         df.createOrReplaceTempView(sec["view"])
-        rows = df.drop("_qlik_order").collect()
+        rows = df.collect()
         out[sec["table"]] = sorted((tuple(r) for r in rows), key=str)
     return out
 

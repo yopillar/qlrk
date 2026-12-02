@@ -9,8 +9,7 @@ Le resultat va dans work/<script>/comparaison.md, dans le manifest (champ
 
 Code retour : 0 si tout est identique, 1 s'il y a des ecarts, 2 si le job
 n'a pas pu tourner, 3 si aucune sortie n'avait d'export Qlik pour comparer.
-Un ecart dans l'ordre des lignes est signale ("identique, ordre
-different") mais ne compte comme ecart qu'avec --strict-order.
+L'ordre des lignes n'est pas compare : Spark n'en a pas.
 
 Le job est lance en entier, comme avec spark-submit, sans --only : la
 facon dont le socle nomme les scripts n'entre pas en jeu.
@@ -19,7 +18,6 @@ Usage :
     python tools/verify.py work/ventes            # lance le job puis compare
     python tools/verify.py work/ventes --no-run   # compare seulement
     python tools/verify.py work/ventes --var sorties=data/output
-    python tools/verify.py work/ventes --strict-order
 
 Les locations de conf/io.yml contiennent des variables (${sorties}...) que
 le socle resout a l'execution. Pour retrouver les fichiers, on les prend
@@ -110,11 +108,6 @@ def main(argv: list[str] | None = None) -> int:
         help="avec --no-run : heure (epoch) du lancement du job, pour ne pas "
         "comparer une sortie qu'il n'a pas reecrite (utilise par migrate.py)",
     )
-    p.add_argument(
-        "--strict-order",
-        action="store_true",
-        help="un ecart dans l'ordre des lignes compte comme un ecart",
-    )
     args = p.parse_args(argv)
     args.workdir = work_dir(args.workdir)
     variables = dict(v.split("=", 1) for v in args.var if "=" in v)
@@ -193,15 +186,12 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 # Les cles AutoNumber / Hash ne peuvent pas avoir les memes
                 # valeurs que dans Qlik, on les sort de la comparaison.
-                # _qlik_order n'est pas comparee comme une colonne : elle sert
-                # a verifier l'ordre des lignes.
                 tech = sec.get("technical_columns", [])
-                ok, detail, order = compare_files(
+                ok, detail = compare_files(
                     ref,
                     Path(out_path),
                     ignore=list(args.ignore) + tech,
                     date_formats=date_formats,
-                    strict_order=args.strict_order,
                 )
                 if tech:
                     detail = (
@@ -209,12 +199,9 @@ def main(argv: list[str] | None = None) -> int:
                         f"{', '.join(tech)}\n\n"
                     ) + detail
                 verdict = "identique" if ok else "different"
-                if ok and order == "different":
-                    verdict = "identique, ordre different"
                 n_ok += ok
                 n_ko += not ok
             sec["compare"] = verdict
-            # Le contenu suffit, que l'ordre des lignes soit le bon ou non.
             # Une requete retouchee a la main depuis la traduction ne dit
             # rien des reponses du modele : on ne les valide pas. Une
             # traduction plus ancienne que l'empreinte (query_sha) passe.

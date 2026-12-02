@@ -40,7 +40,6 @@ def test_migrate_demo_identical_to_qlik(project: Project) -> None:
         "verify.py",
         "work/ventes",
         "--no-run",
-        "--strict-order",
         "--var",
         "sorties=data/output",
     )
@@ -59,7 +58,6 @@ def test_migrate_demo_identical_to_qlik(project: Project) -> None:
         "verify.py",
         "work/calendrier",
         "--no-run",
-        "--strict-order",
         "--var",
         "sorties=data/output",
     )

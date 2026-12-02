@@ -24,13 +24,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from prepare import Inst
 
-# Colonne technique presente dans toutes les tables : l'ordre de chargement
-# Qlik. Le job la cree a la lecture, chaque etape la fait suivre en appliquant
-# les regles de Qlik, et elle est ecrite dans les sorties pour que le script
-# suivant recupere exactement le meme ordre. C'est un array<bigint>, compare
-# element par element. Ca permet a un CONCATENATE de mettre 0 devant les lignes
-# existantes et 1 devant les nouvelles, sans renumeroter toute la table.
-ORD = "_qlik_order"  # ordre de lecture d'un fichier, mis par read_input
+# Ordre de lecture d'un fichier : read_input l'ajoute a la vue in_..., les
+# tables ne le portent pas. Il ne sert qu'aux fonctions d'ordre (Peek,
+# Previous...) et au premier element d'un mapping lu dans un fichier.
+ORD = "_qlik_order"
 
 # Fonctions dont le resultat depend de l'ordre des lignes : seules elles ont
 # besoin d'un ordre (ORDER BY du script, sinon l'ordre de lecture du fichier)
@@ -3333,8 +3330,8 @@ class SectionTranslator:
         }[how]
         added = [f"b.{ident(c)}" for c in right_cols if c not in keys]
         if how in ("left", "inner"):
-            # "a.*" : les colonnes de gauche (ordre et _qlik_order compris),
-            # puis les nouvelles. Ca evite de relister toute la table a chaque
+            # "a.*" : les colonnes de gauche, dans leur ordre, puis les
+            # nouvelles. Ca evite de relister toute la table a chaque
             # jointure, ce qui donnait des requetes enormes sur les tables tres
             # enrichies.
             select = ["a.*"] + added
@@ -3600,8 +3597,8 @@ class SectionTranslator:
         # La derniere CTE produit deja ces colonnes, dans cet ordre : un
         # SELECT * suffit. La liste ne reste que s'il y a un doublon a ecarter
         # ou une partie que le modele ecrit (ses colonnes ne sont pas sures).
-        # Avec a.* ou *, les colonnes et leur ordre viennent de l'etoile
-        # (_qlik_order au milieu) : la liste garde l'ordre attendu.
+        # Avec a.* ou *, les colonnes et leur ordre viennent de l'etoile :
+        # la liste garde l'ordre attendu.
         star = re.search(
             r"(?:\bSELECT\s+(?:DISTINCT\s+)?|[\w`]\.|,\s*)\*(?=\s*(?:,|FROM\b|$))",
             last.sql,
