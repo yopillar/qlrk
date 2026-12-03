@@ -2,6 +2,7 @@
 
 import datetime as dt
 import decimal
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -67,9 +68,12 @@ def test_csv_options_declared(project: Project) -> None:
     # options du lecteur CSV de Spark, d'apres la specification Qlik
     assert conf["inputs"]["ventes"]["format"] == "csv"
     sites = conf["inputs"]["ref_sites_2024"]
+    # dates a la francaise par defaut
     assert sites["options"] == {
         "header": True,
         "mode": "PERMISSIVE",
+        "dateFormat": "dd/MM/yyyy",
+        "timestampFormat": "dd/MM/yyyy HH:mm:ss",
         "encoding": "UTF-8",
         "sep": ",",
     }
@@ -94,6 +98,9 @@ def test_csv_without_header_file_absent(project: Project) -> None:
     assert conf["inputs"]["codes"]["options"] == {
         "header": False,
         "mode": "PERMISSIVE",
+        "dateFormat": "dd/MM/yyyy",
+        "timestampFormat": "dd/MM/yyyy HH:mm:ss",
+        "encoding": "UTF-8",
         "sep": ";",
     }
     schema = yaml.safe_load(
@@ -203,14 +210,69 @@ def test_excel_input_declared_with_its_sheets(project: Project) -> None:
     project.run("prepare.py", "--collect", "script_qvd/tarifs.qvs")
     project.run("fill_conf.py", "script_qvd/tarifs.qvs")
     conf = yaml.safe_load((project / "conf/io.yml").read_text(encoding="utf-8"))
-    entry = conf["inputs"]["tarifs"]
+    # lu sur la feuille Prix et sans feuille : deux entrees
+    entry = conf["inputs"]["tarifs_prix"]
     assert entry["format"] == "xlsx"
     assert entry["location"] == "${entrees}/tarifs.xlsx"
     assert entry["options"] == {"sheets": "Prix"}
+    assert conf["inputs"]["tarifs"]["options"] == {"sheets": "*"}
     schema = yaml.safe_load(
-        (project / "conf/schemas/tarifs.yml").read_text(encoding="utf-8")
+        (project / "conf/schemas/tarifs_prix.yml").read_text(encoding="utf-8")
     )
     assert list(schema["columns"]) == ["Code", "Libelle"]
+
+
+def test_excel_sheets_get_their_own_entry(project: Project) -> None:
+    """Un fichier Excel lu sur deux feuilles aux colonnes differentes : une
+    entree et un schema par feuille, et chaque table lit la vue de sa
+    feuille."""
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("openpyxl")
+    with pd.ExcelWriter(project / "data/input/ref.xlsx") as writer:
+        pd.DataFrame({"Code": [1, 2], "Libelle": ["a", "b"]}).to_excel(
+            writer, sheet_name="Produits", index=False
+        )
+        pd.DataFrame({"Site": ["S1"], "Region": ["Nord"], "Surface": [120.5]}).to_excel(
+            writer, sheet_name="Sites", index=False
+        )
+    # la feuille entre crochets, comme Qlik l'ecrit
+    (project / "script_qvd/ref.qvs").write_text(
+        "Produits:\nLOAD Code, Libelle\n"
+        "FROM [lib://in/ref.xlsx]\n(ooxml, embedded labels, table is [Produits]);\n"
+        "STORE Produits INTO [lib://out/produits.qvd] (qvd);\n"
+        "Sites:\nLOAD Site, Region, Surface\n"
+        "FROM [lib://in/ref.xlsx]\n(ooxml, embedded labels, table is [Sites]);\n"
+        "STORE Sites INTO [lib://out/sites.qvd] (qvd);\n"
+    )
+    project.run("prepare.py", "--collect", "script_qvd/ref.qvs")
+    project.run("fill_conf.py", "script_qvd/ref.qvs")
+    conf = yaml.safe_load((project / "conf/io.yml").read_text(encoding="utf-8"))
+    assert conf["inputs"]["ref_produits"]["options"] == {"sheets": "Produits"}
+    assert conf["inputs"]["ref_sites"]["options"] == {"sheets": "Sites"}
+    schemas = {
+        n: yaml.safe_load(
+            (project / f"conf/schemas/{n}.yml").read_text(encoding="utf-8")
+        )["columns"]
+        for n in ("ref_produits", "ref_sites")
+    }
+    assert list(schemas["ref_produits"]) == ["Code", "Libelle"]
+    assert list(schemas["ref_sites"]) == ["Site", "Region", "Surface"]
+    project.run("prepare.py", "script_qvd/ref.qvs")
+    manifest = json.loads(
+        (project / "work/ref/manifest.json").read_text(encoding="utf-8")
+    )
+    views = {
+        s["table"]: set(s["views"]) for s in manifest["sections"] if s.get("views")
+    }
+    assert views["Produits"] == {"in_ref_produits"}
+    assert views["Sites"] == {"in_ref_sites"}
+    for sec in manifest["sections"]:
+        if sec["table"] == "Sites":
+            assert sec["views"]["in_ref_sites"]["columns"] == [
+                "Site",
+                "Region",
+                "Surface",
+            ]
 
 
 def test_types_from_script_comparisons_and_shared_fields(project: Project) -> None:
@@ -359,8 +421,9 @@ def test_parquet_types_keep_precision(tmp_path: Path) -> None:
 
 
 def test_csv_values_give_dates_and_booleans(tmp_path: Path) -> None:
-    """Dates et horodatages ISO et booleens d'un CSV sont types, pas les
-    dates a la francaise ni les fausses dates."""
+    """Dates et horodatages au format de lecture (a la francaise) et
+    booleens d'un CSV sont types ; une date ISO ou fausse reste en string,
+    Spark la lirait en null."""
     path = tmp_path / "t.csv"
     path.write_text(
         "jour;moment;actif;fr;faux;mixte\n"
@@ -371,12 +434,12 @@ def test_csv_values_give_dates_and_booleans(tmp_path: Path) -> None:
     )
     _, types, _ = csv_types(path)
     assert types == {
-        "jour": "date",
-        "moment": "timestamp",
+        "jour": "string",
+        "moment": "string",
         "actif": "boolean",
-        "fr": "string",
+        "fr": "date",
         "faux": "string",
-        "mixte": "timestamp",
+        "mixte": "string",
     }
 
 
@@ -385,3 +448,159 @@ def test_check_keeps_decimal_precision() -> None:
     assert spark_type("DECIMAL(18,2)") == "DECIMAL(18,2)"
     assert spark_type("decimal") == "DECIMAL(38,10)"
     assert spark_type("binary") == "BINARY"
+
+
+def test_french_dates_typed_in_csv(tmp_path: Path) -> None:
+    """Une colonne exactement au format de lecture (dd/MM/yyyy, dd/MM/yyyy
+    HH:mm:ss) est typee date ou timestamp. Une autre forme (ISO, 1/2/2024,
+    date et horodatage melanges) reste en string : Spark la lirait en null."""
+    path = tmp_path / "f.csv"
+    path.write_text(
+        "Fr;FrTs;Iso;Court;Mix\n"
+        "31/01/2024;31/01/2024 10:05:00;2024-01-31;1/2/2024;31/01/2024\n"
+        "01/02/2024;01/02/2024 08:00:00;2024-02-01;01/02/2024;"
+        "01/02/2024 08:00:00\n",
+        encoding="utf-8",
+    )
+    _, types, _ = csv_types(path)
+    assert types == {
+        "Fr": "date",
+        "FrTs": "timestamp",
+        "Iso": "string",
+        "Court": "string",
+        "Mix": "string",
+    }
+
+
+def test_excel_sheet_never_uses_another_sheet_entry(project: Project) -> None:
+    """Une ancienne entree pour la feuille 1 seulement : la lecture de la
+    feuille 2 ne la reprend pas, elle recoit sa propre entree ; et des
+    crochets dans sheets sont signales (le socle chercherait [Feuil1])."""
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("openpyxl")
+    with pd.ExcelWriter(project / "data/input/ref.xlsx") as writer:
+        pd.DataFrame({"Code": [1]}).to_excel(writer, sheet_name="Feuil1", index=False)
+        pd.DataFrame({"Site": ["S1"]}).to_excel(
+            writer, sheet_name="Feuil2", index=False
+        )
+    io_yml = project / "conf/io.yml"
+    io_yml.write_text(
+        io_yml.read_text(encoding="utf-8").replace(
+            "inputs:\n",
+            "inputs:\n   ref:\n       format: xlsx\n"
+            "       schema_file: schemas/ref.yml\n"
+            "       location: ${entrees}/ref.xlsx\n"
+            "       options: {sheets: '[Feuil1]'}\n",
+        ),
+        encoding="utf-8",
+    )
+    (project / "conf/schemas/ref.yml").write_text(
+        "columns:\n  Code: BIGINT\n", encoding="utf-8"
+    )
+    (project / "script_qvd/ref.qvs").write_text(
+        "A:\nLOAD Code FROM [lib://in/ref.xlsx] (ooxml, embedded labels, "
+        "table is [Feuil1]);\nSTORE A INTO [lib://out/a.qvd] (qvd);\n"
+        "B:\nLOAD Site FROM [lib://in/ref.xlsx] (ooxml, embedded labels, "
+        "table is [Feuil2]);\nSTORE B INTO [lib://out/b.qvd] (qvd);\n"
+    )
+    project.run("prepare.py", "--collect", "script_qvd/ref.qvs")
+    res = project.run("fill_conf.py", "script_qvd/ref.qvs")
+    assert "Ecrire sheets: Feuil1" in res.stdout, res.stdout
+    conf = yaml.safe_load(io_yml.read_text(encoding="utf-8"))
+    assert conf["inputs"]["ref_feuil2"]["options"] == {"sheets": "Feuil2"}
+    project.run("prepare.py", "script_qvd/ref.qvs")
+    manifest = json.loads(
+        (project / "work/ref/manifest.json").read_text(encoding="utf-8")
+    )
+    views = {
+        s["table"]: set(s["views"]) for s in manifest["sections"] if s.get("views")
+    }
+    assert views == {"A": {"in_ref"}, "B": {"in_ref_feuil2"}}
+
+
+@pytest.mark.spark
+def test_csv_accents_read_in_their_encoding(project: Project, tmp_path: Path) -> None:
+    """Un CSV en UTF-8 est declare en UTF-8, un CSV en ANSI de Windows en
+    windows-1252 : les accents des noms de colonnes et des valeurs sont
+    gardes, au schema comme a la lecture par Spark."""
+    from check import get_parser
+    from fill_conf import csv_encoding
+
+    header, row = "Code;Libell\u00e9\n", "1;\u00e9t\u00e9\n"
+    utf8, ansi = tmp_path / "u.csv", tmp_path / "a.csv"
+    utf8.write_text(header + row, encoding="utf-8")
+    ansi.write_text(header + row, encoding="cp1252")
+    assert csv_encoding(utf8) == "UTF-8"
+    assert csv_encoding(ansi) == "windows-1252"
+    assert csv_types(ansi)[0] == ["Code", "Libell\u00e9"]
+    spark = get_parser().spark
+    # Spark 3.5 (la cible) lit le windows-1252 ; Spark 4 ne l'accepte plus
+    # sans spark.sql.legacy.javaCharsets
+    files = [(utf8, "UTF-8")]
+    if spark.version.startswith("3."):
+        files.append((ansi, "windows-1252"))
+    for path, encoding in files:
+        df = spark.read.options(header=True, sep=";", encoding=encoding).csv(str(path))
+        assert df.columns == ["Code", "Libell\u00e9"]
+        assert df.collect()[0][1] == "\u00e9t\u00e9"
+    # de bout en bout : l'entree ajoutee a io.yml porte l'encodage du fichier
+    (project / "data/input/produits.csv").write_bytes(ansi.read_bytes())
+    (project / "script_qvd/p.qvs").write_text(
+        "P:\nLOAD * FROM [lib://in/produits.csv] (txt, embedded labels, "
+        "delimiter is ';');\nSTORE P INTO [lib://out/p.qvd] (qvd);\n"
+    )
+    project.run("prepare.py", "--collect", "script_qvd/p.qvs")
+    project.run("fill_conf.py", "script_qvd/p.qvs")
+    conf = yaml.safe_load((project / "conf/io.yml").read_text(encoding="utf-8"))
+    assert conf["inputs"]["produits"]["options"]["encoding"] == "windows-1252"
+    schema = yaml.safe_load(
+        (project / "conf/schemas/produits.yml").read_text(encoding="utf-8")
+    )
+    assert "Libell\u00e9" in schema["columns"]
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("table is Feuil1", "table is Feuil2"),
+        ("table is [Feuil1]", "table is [Feuil2]"),
+        ("table is Ma Feuille", "table is 'Autre Feuille'"),
+        ("table is Feuil1$", "table is [Feuil2$]"),
+    ],
+    ids=["sans_crochets", "crochets", "espaces_guillemets", "dollar_xls"],
+)
+def test_excel_sheet_written_any_way(project: Project, first: str, second: str) -> None:
+    """La feuille de table is ... est reconnue quelle que soit son ecriture
+    (crochets ou non, espaces, guillemets, $ d'un .xls) : deux FROM du meme
+    fichier sur deux feuilles lisent chacun la vue de leur feuille."""
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("openpyxl")
+    names = [
+        s.split(" is ", 1)[1].strip("[]'\"$ ").rstrip("$") for s in (first, second)
+    ]
+    with pd.ExcelWriter(project / "data/input/ref.xlsx") as writer:
+        pd.DataFrame({"Code": [1]}).to_excel(writer, sheet_name=names[0], index=False)
+        pd.DataFrame({"Site": ["S1"]}).to_excel(
+            writer, sheet_name=names[1], index=False
+        )
+    (project / "script_qvd/ref.qvs").write_text(
+        f"A:\nLOAD Code FROM [lib://in/ref.xlsx] (ooxml, embedded labels, {first});\n"
+        "STORE A INTO [lib://out/a.qvd] (qvd);\n"
+        f"B:\nLOAD Site FROM [lib://in/ref.xlsx]\n(ooxml, embedded labels, {second});\n"
+        "STORE B INTO [lib://out/b.qvd] (qvd);\n"
+    )
+    project.run("prepare.py", "--collect", "script_qvd/ref.qvs")
+    project.run("fill_conf.py", "script_qvd/ref.qvs")
+    conf = yaml.safe_load((project / "conf/io.yml").read_text(encoding="utf-8"))
+    sheets = {e.get("options", {}).get("sheets") for e in conf["inputs"].values()}
+    assert set(names) <= sheets
+    project.run("prepare.py", "script_qvd/ref.qvs")
+    manifest = json.loads(
+        (project / "work/ref/manifest.json").read_text(encoding="utf-8")
+    )
+    columns = {
+        s["table"]: [c for v in s["views"].values() for c in (v.get("columns") or [])]
+        for s in manifest["sections"]
+        if s.get("views")
+    }
+    assert columns == {"A": ["Code"], "B": ["Site"]}

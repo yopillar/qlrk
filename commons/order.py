@@ -1,8 +1,9 @@
 """Ordre de chargement des lignes, comme dans Qlik.
 
 Qlik traite les lignes dans l'ordre ou elles ont ete chargees ; Spark n'a
-pas d'ordre. Chaque table porte donc une colonne technique, LOAD_ORDER, que
-les requetes generees utilisent pour Peek, Previous, RowNo...
+pas d'ordre. La lecture d'un fichier ajoute donc une colonne technique,
+LOAD_ORDER, sur sa vue (pas sur les tables) : les requetes generees s'en
+servent pour Peek, Previous, RowNo... et elle n'est jamais ecrite.
 """
 
 from __future__ import annotations
