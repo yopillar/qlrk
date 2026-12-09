@@ -19,7 +19,9 @@ never write files. Think in English; SQL comments in French. Answer with one
 - Booleans are -1 (true) and 0 (false); any non-zero number is true.
 - `'l''ete'` in Qlik is `"l'ete"` in Spark SQL (never `''` in Spark).
 - `STORE` writes, `DROP TABLE` frees memory (not translated).
-- `Date(x, 'fmt')`, `Num(x, 'fmt')` are display formats only: keep the type.
+- `Date(x, 'fmt')`, `Num(x, 'fmt')` are display formats only: inside a
+  calculation keep x as is (a timestamp keeps its time, as in Qlik). A
+  field that is only `Date(x)` shows the day: `CAST(x AS DATE)`.
 - `AddMonths(d, n)` is `add_months(d, n)` (plural). `add_month`, `month_add`
   and `dateadd` do not exist in Spark. `AddYears(d, n)` is
   `add_months(d, 12 * n)`.

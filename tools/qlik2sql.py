@@ -1428,8 +1428,13 @@ def translate_function(
         return shift_date(DateSql(QLIK_DAY_ZERO), "+", NumSql(as_value(a[0])))
     if n == "date" and a and isinstance(a[0], StrField):
         return parse_date(a[0], ctx)
+    if n == "timestamp" and a and isinstance(a[0], TsSql):
+        return a[0]  # deja un timestamp : le format ne change rien
     if n == "date" and a and isinstance(a[0], DateSql):
-        return DateSql(a[0] if not isinstance(a[0], TsSql) else f"CAST({a[0]} AS DATE)")
+        # Date() n'est qu'un format d'affichage : dans un calcul, la valeur
+        # garde son heure, comme dans Qlik. Un champ qui n'est que Date(...)
+        # est affiche en date (voir display_date).
+        return a[0]
     sql = _translate_function(name, a, raw, distinct, ctx)
     values = a[1:] if n == "if" else a
     if n in ("if", "alt", "coalesce", "rangemax", "rangemin") and values:
@@ -2104,6 +2109,27 @@ def find_keywords(text: str, words: tuple[str, ...]) -> list[tuple[int, str]]:
     return found
 
 
+def display_date(qlik: str, sql: str) -> str:
+    """Champ qui n'est que Date(x) : ce que Qlik affiche et exporte, le jour
+    sans l'heure. Ailleurs, Date() garde la valeur entiere.
+
+    Args:
+        qlik: l'expression Qlik du champ.
+        sql: sa traduction.
+
+    Returns:
+        La traduction, en date si x a une heure.
+    """
+    m = re.match(r"\s*Date\s*\(", qlik, re.I)
+    if not m or not isinstance(sql, TsSql):
+        return sql
+    text = qlik.rstrip()
+    closes = [i for i, depth in _scan(text) if depth == 0 and text[i] == ")"]
+    if not closes or closes[0] != len(text) - 1:
+        return sql
+    return DateSql(f"CAST({sql} AS DATE)")
+
+
 def split_top(s: str, sep: str = ",") -> list[str]:
     """Decoupe sur sep au premier niveau, hors chaines et parentheses."""
     parts, last = [], 0
@@ -2227,6 +2253,48 @@ def split_statement(text: str) -> tuple[list[Segment], str | None, int | None]:
     return segs, sql_text, first
 
 
+def inline_fields(line: str, delim: str) -> list[str]:
+    """Champs d'une ligne d'INLINE. Comme dans Qlik, une valeur entre
+    apostrophes ou guillemets perd ses guillemets ('I' est I, 'l''autre'
+    est l'autre) et peut contenir le separateur ; sinon elle est prise telle
+    quelle, espaces autour en moins.
+
+    Args:
+        line: la ligne.
+        delim: le separateur.
+
+    Returns:
+        Les valeurs de la ligne.
+    """
+    fields: list[str] = []
+    i, n = 0, len(line)
+    while True:
+        while i < n and line[i] in " \t" and line[i] != delim:
+            i += 1
+        if i < n and line[i] in "'\"":
+            quote, i, value = line[i], i + 1, ""
+            while i < n:
+                if line[i] == quote:
+                    if i + 1 < n and line[i + 1] == quote:
+                        value, i = value + quote, i + 2
+                        continue
+                    i += 1
+                    break
+                value, i = value + line[i], i + 1
+            end = line.find(delim, i)
+            end = n if end < 0 else end
+            # texte apres le guillemet fermant ('a' b) : garde tel quel
+            value += line[i:end].rstrip()
+        else:
+            end = line.find(delim, i)
+            end = n if end < 0 else end
+            value = line[i:end].strip()
+        fields.append(value)
+        if end >= n:
+            return fields
+        i = end + len(delim)
+
+
 def inline_values(arg: str) -> tuple[list[str], list[list[str]]]:
     """Lit le contenu d'un INLINE [ ... ] (avec ses options eventuelles) et
     renvoie l'en-tete et les lignes."""
@@ -2243,7 +2311,7 @@ def inline_values(arg: str) -> tuple[list[str], list[list[str]]]:
     lines = [line.strip() for line in m.group(1).strip().splitlines() if line.strip()]
     if len(lines) < 1:
         raise Untranslatable("INLINE vide")
-    rows = [[c.strip().strip('"') for c in line.split(delim)] for line in lines]
+    rows = [inline_fields(line, delim) for line in lines]
     header, data = rows[0], rows[1:]
     if any(len(r) != len(header) for r in data):
         raise Untranslatable("INLINE avec un nombre de colonnes irregulier")
@@ -2647,7 +2715,7 @@ class SectionTranslator:
                 continue
             ectx.technical = False
             try:
-                sql = expr(e, ectx)
+                sql = display_date(e, expr(e, ectx))
             except Untranslatable as exc:
                 sql = self.hole(
                     e, "value", str(exc), ectx, alias or e, src_cols, bool(seg.group_by)
@@ -2995,12 +3063,19 @@ class SectionTranslator:
         # fichier sans agregat, c'est l'ordre de lecture ; sinon, la plus
         # petite valeur (identique a Qlik quand les cles sont uniques).
         from_file = seg.source is not None and seg.source[0] == "file"
+        # source sur plusieurs lignes (INLINE) : decalee sous son FROM
+        parts = src.split("\n")
+        inner = (
+            parts[0] + "".join("\n    " + x for x in parts[1:-1]) + "\n  " + parts[-1]
+            if len(parts) > 1
+            else src
+        )
         if from_file and not (seg.group_by or ectx.aggregate_used):
             return (
                 "SELECT map_key, min_by(map_value, __o) AS map_value\n"
                 "FROM (\n"
                 f"  SELECT {k} AS map_key, {v} AS map_value, {ORD} AS __o\n"
-                f"  FROM {src}{where_line}\n"
+                f"  FROM {inner}{where_line}\n"
                 ")\n"
                 "GROUP BY map_key"
             ), src
@@ -3008,7 +3083,7 @@ class SectionTranslator:
             "SELECT map_key, min(map_value) AS map_value\n"
             "FROM (\n"
             f"  SELECT {k} AS map_key, {v} AS map_value\n"
-            f"  FROM {src}{where_line}{group_line}\n"
+            f"  FROM {inner}{where_line}{group_line}\n"
             ")\n"
             "GROUP BY map_key"
         ), src
@@ -3355,7 +3430,7 @@ class SectionTranslator:
                     continue
                 if alias is None or any(name == n for n, _, _ in added):
                     return False
-                sql = expr(e, ectx)
+                sql = display_date(e, expr(e, ectx))
                 if isinstance(sql, DateSql):
                     kind = "timestamp" if isinstance(sql, TsSql) else "date"
                 else:

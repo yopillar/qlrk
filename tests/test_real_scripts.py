@@ -11,7 +11,7 @@ from conf import IoConf
 from conftest import Project
 from fill_conf import columns_read
 from prepare import analyze_script, extract_fields, is_output
-from qlik2sql import ExprCtx, expr
+from qlik2sql import ExprCtx, display_date, expr
 
 
 def insts_of(text: str) -> list[Any]:
@@ -686,7 +686,8 @@ def test_qlik_date_arithmetic(known: bool) -> None:
             for text, expected in DATE_CASES:
                 ctx = ExprCtx("", None, "DD/MM/YYYY", "DD/MM/YYYY hh:mm:ss")
                 ctx.column_types = types
-                sql = expr(text, ctx)
+                # chaque cas est un champ : Date(...) seul s'affiche en date
+                sql = display_date(text, expr(text, ctx))
                 got = spark_text(spark, sql, select)
                 assert got == expected[k], (scenario, text, sql)
     finally:
@@ -1307,3 +1308,38 @@ def test_many_self_joins_become_columns(project: Project) -> None:
         ("P1", "A", 50, 100, 150, 200, None),
         ("P2", "B", 150, 300, 450, 600, 75.0),
     ]
+
+
+def test_inline_quotes_removed_like_qlik() -> None:
+    """Dans un INLINE, 'I' et "I" sont I, 'l''autre' est l'autre, et une
+    valeur entre guillemets peut contenir le separateur."""
+    from qlik2sql import inline_fields
+
+    assert inline_fields("'I', 'Interne'", ",") == ["I", "Interne"]
+    assert inline_fields('"E", "Externe"', ",") == ["E", "Externe"]
+    assert inline_fields("'X', 'l''autre'", ",") == ["X", "l'autre"]
+    assert inline_fields("a, 'b,c', l'ete", ",") == ["a", "b,c", "l'ete"]
+    assert inline_fields("a,,b", ",") == ["a", "", "b"]
+
+
+@pytest.mark.spark
+def test_quoted_inline_mapping_and_date_display(project: Project) -> None:
+    """Mapping INLINE aux valeurs entre apostrophes : la cle I est trouvee.
+    Date(ts) seul s'affiche en date ; dans un calcul, l'heure reste (Date()
+    n'est qu'un format dans Qlik)."""
+    (project / "script_qvd/m.qvs").write_text(
+        "M:\nMAPPING LOAD * INLINE [\nCode, Lib\n'I', 'Interne'\n'X', 'l''autre'\n];\n"
+        "T:\nLOAD Code, ApplyMap('M', Code, '?') AS Lib,\n"
+        "  Date(Timestamp#('2024-03-01 18:30:00', 'YYYY-MM-DD hh:mm:ss')) AS Jour,\n"
+        "  Date(Timestamp#('2024-03-01 18:30:00', 'YYYY-MM-DD hh:mm:ss')) + 1 "
+        "AS Lendemain\nINLINE [\nCode\nI\nX\nZ\n];\n"
+        "STORE T INTO [lib://o/t.qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    project.run("prepare.py", "script_qvd/m.qvs")
+    sql = next((project / "work/m").glob("*_t/query.sql")).read_text(encoding="utf-8")
+    assert "\"'I'\"" not in sql and "('I', 'Interne')" in sql
+    rows = run_sections(project / "work/m")["T"]
+    assert [r[:2] for r in rows] == [("I", "Interne"), ("X", "l'autre"), ("Z", "?")]
+    jour, lendemain = rows[0][2], rows[0][3]
+    assert str(jour) == "2024-03-01" and str(lendemain) == "2024-03-02 18:30:00"
