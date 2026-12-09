@@ -3327,29 +3327,25 @@ class SectionTranslator:
         if not keys or not added:
             return False
         names = [n for n, _ in added]
-        item = (
-            "named_struct("
-            + ", ".join(f"{sql_string(n)}, {ident(n)}" for n in names)
-            + ")"
-        )
-        # collect_list ignore les NULL : une cle vide (qui ne trouve rien
-        # dans Qlik) ou une ligne ecartee par le WHERE ne ramene rien
+        # Les nouveaux champs vont dans une structure : collect_list ignore
+        # les NULL, une valeur NULL seule ferait perdre la ligne.
+        fields = ",\n".join(f"{sql_string(n)}, {v}" for n, v in added)
+        # Une cle vide (qui ne trouve rien dans Qlik) ou une ligne ecartee
+        # par le WHERE ne ramene rien.
         keep = [f"{ident(k)} IS NOT NULL" for k in keys] + (
             [where_sql] if where_sql else []
         )
         agg = "collect_set" if seg.distinct else "collect_list"
         part = ", ".join(ident(k) for k in keys)
-        computed = ",\n           ".join(f"{v} AS {ident(n)}" for n, v in added)
-        select = [f"a.{ident(c)}" for c in left_cols] + [f"b.{ident(n)}" for n in names]
-        outer = "OUTER " if how == "left" else ""
+        gen = "inline_outer" if how == "left" else "inline"
+        select = [ident(c) for c in left_cols] + [f"{gen}(__jointure)"]
         sql = (
             f"SELECT {', '.join(select)}\nFROM (\n"
             f"  SELECT *,\n"
-            f"         {agg}(if({' AND '.join(keep)}, {item}, NULL))\n"
-            f"           OVER (PARTITION BY {part}) AS __joint\n"
-            f"  FROM (\n"
-            f"    SELECT *,\n           {computed}\n    FROM {left}\n  ) c\n) a\n"
-            f"LATERAL VIEW {outer}inline(a.__joint) b AS {', '.join(ident(n) for n in names)}"
+            f"         {agg}(if({' AND '.join(keep)},\n"
+            + _indent(f"named_struct({fields}),\nNULL))", 9 + len(agg) + 4)
+            + f"\n           OVER (PARTITION BY {part}) AS __jointure\n"
+            f"  FROM {left}\n)"
         )
         comment = (
             f"l.{line} : {self.describe(inst)} sur {', '.join(keys)}, "

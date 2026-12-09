@@ -509,7 +509,8 @@ relit avec ce format.
 - **`LEFT/INNER JOIN (T) LOAD cles, champs RESIDENT T`** (une table jointe a
   elle-meme pour ajouter un champ) : pas de vraie jointure, qui relirait
   deux fois tout ce qui precede T. Une fenetre sur la cle
-  (`collect_list(...) OVER (PARTITION BY cle)` puis `inline`) lit T une
+  (`collect_list(...) OVER (PARTITION BY cle)`, puis `inline_outer`
+  qui en refait des lignes) lit T une
   seule fois et garde le resultat de Qlik : une cle en double multiplie les
   lignes, une cle vide ne trouve rien, le `WHERE` et le `DISTINCT` du LOAD
   sont respectes. Un `JOIN` seul (OUTER) garde la jointure.

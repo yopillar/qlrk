@@ -1240,7 +1240,8 @@ def test_self_join_reads_the_table_once(
     code = "\n".join(x for x in sql.splitlines() if not x.startswith("--"))
     assert " JOIN " not in code and "v_1 a" not in code
     assert "OVER (PARTITION BY Site, Produit)" in sql
-    assert ("LATERAL VIEW OUTER" in sql) == join.startswith("LEFT")
+    assert "LATERAL VIEW" not in sql
+    assert ("inline_outer(__jointure)" in sql) == join.startswith("LEFT")
     rows = run_sections(work)["V"]
     if expected is None:
         # Qlik : P1/A ne trouve que la ligne a 150 (300), P2 300, P3 et la
