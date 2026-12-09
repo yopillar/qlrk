@@ -118,6 +118,10 @@ def test_job_is_simple_and_each_table_is_in_the_catalog(project: Project) -> Non
     assert "from scripts import demo_step_010_run_sql\n" in job
     assert "from spark_foundation import pipeline" in job
     assert "    demo_step_010_run_sql.run()\n" in job and len(job.splitlines()) < 60
+    # heures francaises, posees avant l'etape qui lit les fichiers
+    assert job.index('"spark.sql.session.timeZone", "Europe/Paris"') < job.index(
+        "demo_step_010_run_sql.run()"
+    )
     step = (src / "scripts/demo_step_010_run_sql.py").read_text(encoding="utf-8")
     # une liste par script Qlik, une seule boucle, rien sur les entrees
     assert '("ventes__01_ventes.sql", "Ventes", "ventes_enrichies_v2"),' in step

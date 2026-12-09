@@ -122,6 +122,9 @@ def run(spark: SparkSession, args: list[str]) -> None:
         args: les arguments de la ligne de commande, deja lus par
             @pipeline.
     """
+    # Heures francaises : sans ce reglage, Spark prend le fuseau du cluster
+    # (souvent UTC) et une date lue a minuit recule d'un jour.
+    spark.conf.set("spark.sql.session.timeZone", "Europe/Paris")
     {step}.run()
 
 

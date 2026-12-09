@@ -146,7 +146,6 @@ du job) :
 
 ```bash
 spark-submit --name <projet> --deploy-mode client \
-    --conf spark.sql.session.timeZone=Europe/Paris \
     --py-files <spark-foundation-core et pyspark-commons, s'ils ne sont pas installes> \
     src/job_<projet>.py [--from <script> | --only <script>]
 ```
@@ -155,11 +154,13 @@ En mode client, le driver lit `src/scripts/` et `src/sql/` sur place. Le
 mode cluster demanderait d'envoyer aussi ces dossiers et `conf/` : ce n'est
 pas prevu pour l'instant. Les reglages SQL dont dependent les requetes
 (sensibilite a la casse, ANSI desactive, `timeParserPolicy=CORRECTED`,
-`analyzer.maxIterations=10000`) sont poses par le socle. Seul le fuseau
-horaire est a passer (`--conf spark.sql.session.timeZone=Europe/Paris`) :
-le socle ne le fixe pas et Spark prend celui du cluster, souvent UTC. En
-UTC, un horodatage a minuit heure de Paris est relu a 23 h la veille, et sa
-date recule d'un jour. Chaque entree CSV ajoutee a `conf/io.yml` indique les
+`analyzer.maxIterations=10000`) sont poses par le socle. Le fuseau horaire
+(`Europe/Paris`) est pose par le job, avant l'etape 010 : le socle ne le
+fixe pas et Spark prendrait celui du cluster, souvent UTC. En UTC, un
+horodatage a minuit heure de Paris est relu a 23 h la veille, et sa date
+recule d'un jour. Un job cree avant ce reglage ne l'a pas : ajouter la
+ligne `spark.conf.set("spark.sql.session.timeZone", "Europe/Paris")` dans
+`run()`, ou passer `--conf spark.sql.session.timeZone=Europe/Paris`. Chaque entree CSV ajoutee a `conf/io.yml` indique les
 formats de date a la francaise dans ses options de lecture
 (`dateFormat: dd/MM/yyyy`, `timestampFormat: dd/MM/yyyy HH:mm:ss`).
 
