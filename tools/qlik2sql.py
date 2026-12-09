@@ -1482,8 +1482,9 @@ def translate_function(
     return sql
 
 
-# Colonne de travail d'une table jointe a elle-meme (voir self_join)
-JOINED = "valeurs_jointes"
+# Jointures d'une table avec elle-meme (champ calcule ligne a ligne)
+# gardees en vraie jointure : au pire 2^n relectures de ce qui precede.
+MAX_SELF_JOINS = 2
 
 
 def _over(sql: str, part: str, where_sql: str | None) -> str | None:
@@ -2359,6 +2360,7 @@ class SectionTranslator:
         self.cur: dict[str, str] = {}  # table -> CTE courante
         self.cols: dict[str, list[str] | None] = {}
         self.notes: list[str] = []
+        self.self_joins = 0  # tables jointes a elles-memes, voir self_join
         self.needs_order = False  # le LOAD en cours a une fonction d'ordre
         self.order_source = False  # et lit un fichier : ordre de lecture
         self.todos: list[str] = []
@@ -3291,8 +3293,9 @@ class SectionTranslator:
         de Qlik :
         - GROUP BY sur la cle : sum(x) OVER (PARTITION BY cle) ;
         - DISTINCT et champs calcules sur la cle seule : une colonne de plus ;
-        - sinon, les valeurs des lignes de meme cle remises en lignes (une
-          cle en double multiplie les lignes, comme dans Qlik).
+        - sinon (champ calcule ligne a ligne), une vraie jointure pour les
+          MAX_SELF_JOINS premieres, puis le champ calcule sur la ligne
+          elle-meme (identique a Qlik si la cle est unique, signale).
         Une cle vide ne trouve rien, comme dans Qlik.
 
         Returns:
@@ -3419,28 +3422,36 @@ class SectionTranslator:
                 )
             self.add(target, sql, f"{what} (champs de la cle)", cols)
             return True
-        # Cas general : pour chaque ligne, les valeurs des lignes de meme
-        # cle (ce que la jointure trouverait), remises en lignes par
-        # inline_outer. Elles vont dans une structure : collect_list ignore
-        # les NULL, une valeur NULL seule ferait perdre la ligne.
-        fields = ",\n".join(f"{sql_string(n)}, {v}" for n, v, _ in added)
-        keep = [not_null] + ([where_sql] if where_sql else [])
-        agg = "collect_set" if seg.distinct else "collect_list"
-        gen = "inline_outer" if how == "left" else "inline"
-        select = [ident(c) for c in left_cols] + [f"{gen}({JOINED})"]
-        sql = (
-            f"SELECT {', '.join(select)}\nFROM (\n"
-            f"  SELECT *,\n"
-            f"         {agg}(if({' AND '.join(keep)},\n"
-            + _indent(f"named_struct({fields}),\nNULL))", 9 + len(agg) + 4)
-            + f"\n           OVER (PARTITION BY {part}) AS {JOINED}\n"
-            f"  FROM {left}\n)"
+        # Cas general (champ calcule ligne a ligne) : les premieres restent
+        # une vraie jointure, juste dans tous les cas. Au-dela, chacune
+        # doublerait encore les relectures : le champ est calcule sur la
+        # ligne elle-meme, ce qui ne donne le resultat de Qlik que si la cle
+        # est unique et non vide (Qlik multiplie les lignes d'une cle en
+        # double). Le rapport le signale.
+        self.self_joins += 1
+        if self.self_joins <= MAX_SELF_JOINS:
+            return False
+        keyset = ", ".join(keys)
+        name = self.ctx.table_name(target)
+        inst.warnings.append(
+            f"{name} jointe a elle-meme : "
+            f"champs calcules sur la ligne, sans jointure, au-dela de "
+            f"{MAX_SELF_JOINS} jointures de ce genre (chacune doublerait les "
+            f"relectures). Identique a Qlik si la cle {keyset} est unique et "
+            f"non vide dans {name}"
         )
-        comment = (
-            f"{what} : {JOINED} = les valeurs des lignes de meme cle, "
-            "remises en lignes (une cle en double multiplie les lignes, comme Qlik)"
-        )
-        self.add(target, sql, comment, cols)
+        values = [
+            f"CASE WHEN {where_sql} THEN {v} END AS {ident(n)}"
+            if where_sql and how == "left"
+            else f"{v} AS {ident(n)}"
+            for n, v, _ in added
+        ]
+        sql = "SELECT *,\n       " + ",\n       ".join(values) + f"\nFROM {left}"
+        if how == "inner":
+            sql += f"\nWHERE {not_null}" + (
+                f" AND {safe_where(where_sql)}" if where_sql else ""
+            )
+        self.add(target, sql, f"{what} (champs calcules sur la ligne)", cols)
         return True
 
     def crosstable(

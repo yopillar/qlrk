@@ -507,14 +507,15 @@ relit avec ce format.
 - **`JOIN`** (cles implicites, ordre des colonnes de Qlik), **`KEEP`**,
   **`CONCATENATE`**, l'auto-concatenation et **`DROP FIELD`**.
 - **`LEFT/INNER JOIN (T) LOAD cle, champs RESIDENT T`** (une table jointe a
-  elle-meme pour ajouter des champs) : pas de vraie jointure, qui relirait
-  deux fois tout ce qui precede T (et 2^n fois apres n jointures de ce
-  genre). Une fenetre sur la cle lit T une seule fois, avec le resultat de
-  Qlik (cle en double, cle vide, `WHERE`, `DISTINCT`) :
+  elle-meme pour ajouter des champs) : une vraie jointure relit deux fois
+  tout ce qui precede T, et 2^n fois apres n jointures de ce genre. Selon
+  le cas :
   - `GROUP BY` sur la cle : `sum(Montant) OVER (PARTITION BY Client)` ;
   - `DISTINCT` et champs calcules sur la cle seule : une colonne de plus ;
-  - sinon `valeurs_jointes`, les valeurs des lignes de meme cle, remises en
-    lignes par `inline_outer` (une cle en double multiplie les lignes).
+  - sinon (champ calcule ligne a ligne) : une vraie jointure pour les deux
+    premieres de la table, juste dans tous les cas ; au-dela, le champ est
+    calcule sur la ligne elle-meme, identique a Qlik si la cle est unique et
+    non vide (signale dans le rapport).
   Un `JOIN` seul (OUTER), un `ApplyMap`, `Exists`, `Peek` ou une cle
   calculee gardent la jointure classique.
 - **Requete finale** : quand la derniere CTE donne deja les bonnes

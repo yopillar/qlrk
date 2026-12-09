@@ -1232,7 +1232,7 @@ SELF_VALUES = (
             "SELECT Site, Produit, CASE WHEN Montant > 100 THEN 'G' END AS T FROM s",
             "LEFT",
             ["Site", "Produit"],
-            "inline_outer(valeurs_jointes)",
+            "LEFT JOIN v_joined_1 b",
         ),
         (
             "LEFT JOIN (V) LOAD Site, Produit, Montant * 2 AS T RESIDENT V "
@@ -1240,7 +1240,7 @@ SELF_VALUES = (
             "SELECT Site, Produit, Montant * 2 AS T FROM s WHERE Montant > 60",
             "LEFT",
             ["Site", "Produit"],
-            "inline_outer(valeurs_jointes)",
+            "LEFT JOIN v_joined_1 b",
         ),
         (
             "INNER JOIN (V) LOAD DISTINCT Site, Produit, "
@@ -1249,16 +1249,17 @@ SELF_VALUES = (
             "CASE WHEN Montant > 100 THEN 'G' ELSE 'P' END AS T FROM s",
             "INNER",
             ["Site", "Produit"],
-            "collect_set(",
+            "INNER JOIN v_joined_1 b",
         ),
     ],
 )
 def test_self_join_reads_the_table_once(
     project: Project, qlik: str, right: str, how: str, keys: list[str], form: str
 ) -> None:
-    """JOIN (V) LOAD ... RESIDENT V : V n'est lue qu'une fois (fenetre sur la
-    cle) et le resultat est celui de la vraie jointure : cle en double, cle
-    vide, WHERE, DISTINCT, INNER, valeur NULL."""
+    """JOIN (V) LOAD ... RESIDENT V : total par cle et champs de la cle en
+    fenetre, sans relire V ; un champ calcule ligne a ligne reste une vraie
+    jointure (la premiere). Resultat de la vraie jointure dans tous les cas :
+    cle en double, cle vide, WHERE, DISTINCT, INNER, valeur NULL."""
     from check import get_parser
 
     (project / "script_qvd/auto.qvs").write_text(
@@ -1269,10 +1270,40 @@ def test_self_join_reads_the_table_once(
     work = project / "work/auto"
     sql = next(work.glob("*/query.sql")).read_text(encoding="utf-8")
     code = "\n".join(x for x in sql.splitlines() if not x.startswith("--"))
-    assert " JOIN " not in code and form in code
+    assert form in code
+    assert (" JOIN " in code) == ("v_joined" in form)
     spark = get_parser().spark
     spark.sql(SELF_VALUES).createOrReplaceTempView("s")
     on = " AND ".join(f"a.{k} = b.{k}" for k in keys)
     ref = spark.sql(f"SELECT a.*, b.T FROM s a {how} JOIN ({right}) b ON {on}")
     expected = sorted((tuple(r) for r in ref.collect()), key=str)
     assert run_sections(work)["V"] == expected
+
+
+@pytest.mark.spark
+def test_many_self_joins_become_columns(project: Project) -> None:
+    """Au-dela de deux jointures de V avec elle-meme (champs ligne a ligne),
+    les suivantes sont des colonnes calculees sur la ligne, signalees :
+    identique a la vraie jointure quand la cle est unique."""
+    loads = "".join(
+        f"LEFT JOIN (V) LOAD Site, Produit, Montant * {k} AS M{k} RESIDENT V;\n"
+        for k in (2, 3, 4)
+    )
+    (project / "script_qvd/auto.qvs").write_text(
+        "V:\nLOAD * INLINE [\nSite, Produit, Montant\nP1, A, 50\nP2, B, 150\n];\n"
+        + loads
+        + "LEFT JOIN (V) LOAD Site, Produit, Montant / 2 AS M5 RESIDENT V "
+        "WHERE Montant > 100;\nSTORE V INTO [lib://o/v.qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    project.run("prepare.py", "script_qvd/auto.qvs")
+    work = project / "work/auto"
+    sql = next(work.glob("*/query.sql")).read_text(encoding="utf-8")
+    assert sql.count("LEFT JOIN v_joined") == 2
+    assert "Montant * 4 AS M4" in sql and "WHEN Montant > 100 THEN Montant / 2" in sql
+    manifest = json.loads((work / "manifest.json").read_text(encoding="utf-8"))
+    assert "cle Site, Produit est unique" in json.dumps(manifest)
+    assert run_sections(work)["V"] == [
+        ("P1", "A", 50, 100, 150, 200, None),
+        ("P2", "B", 150, 300, 450, 600, 75.0),
+    ]
