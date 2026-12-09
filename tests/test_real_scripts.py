@@ -968,8 +968,8 @@ def test_alt_skips_text_that_is_not_a_number() -> None:
 def test_calendar_and_peek_in_spark_style(project: Project) -> None:
     """Le calendrier de Qlik (AUTOGENERATE fin - debut + 1, debut + RecNo()
     - 1) devient sequence(debut, fin), et chaque Peek une CTE d'une ligne,
-    ecrite une fois ; la requete finale est un SELECT * quand les colonnes
-    sont deja les bonnes."""
+    ecrite une fois ; la derniere CTE devient la requete finale quand ses
+    colonnes sont deja les bonnes."""
     project.run("prepare.py", "script_qvd/calendrier")
     work = project / "work/calendrier"
     sql = next(work.glob("*_calendrier/query.sql")).read_text(encoding="utf-8")
@@ -979,8 +979,10 @@ def test_calendar_and_peek_in_spark_style(project: Project) -> None:
     assert sql.count("ORDER BY MinDate, MaxDate\n  LIMIT 1") == 2
     assert "_qlik_order" not in sql and "__recno" not in sql
     assert "RecNo" not in sql and "__jour AS Jour" in sql
-    # une ligne vide entre la derniere CTE et la requete finale
-    assert sql.rstrip().endswith(")\n\nSELECT *\nFROM calendrier_1")
+    # pas de "SELECT * FROM calendrier_1" : une ligne vide entre la derniere
+    # CTE et la requete finale, qui est le calendrier lui-meme
+    assert "calendrier_1 AS (" not in sql and "SELECT *\nFROM" not in sql
+    assert ")\n\n-- l." in sql and sql.rstrip().endswith("AS __jour)")
 
 
 @pytest.mark.spark
@@ -1119,7 +1121,7 @@ def test_order_functions_without_load_order_column(project: Project) -> None:
     # l'ordre de lecture du fichier sert au calcul, jamais en sortie
     for table in ("Src", "Trie", "Libre"):
         assert "_qlik_order" not in sql[table], table
-    assert "_qlik_order" not in sql["Lu"].split("\nSELECT")[-1]
+    assert "_qlik_order" not in sql["Lu"].replace("ORDER BY _qlik_order", "")
     assert "ORDRE NON GARANTI" in notes
     tables = run_sections(project / "work/ordre")
     # Qlik, trie sur Id : 1 (rien avant), 2 (apres 1 : 10), 3 (apres 2 : 20)
@@ -1177,3 +1179,77 @@ def test_load_distinct_like_qlik(project: Project, load: str, expected: int) -> 
     project.run("prepare.py", "script_qvd/d.qvs")
     rows = run_sections(project / "work/d")["T"]
     assert len(rows) == expected, rows
+
+
+# Site X devient NULL : une vraie cle vide (un vide d'INLINE est '', qui
+# se joint comme une valeur)
+SELF_SRC = (
+    "V:\nLOAD If(Site = 'X', Null(), Site) AS Site, Produit, Montant INLINE [\n"
+    "Site, Produit, Montant\nP1, A, 50\nP1, A, 150\nP2, B, 150\nX, C, 200\n"
+    "P3, D, 40\n];\n"
+)
+
+
+@pytest.mark.spark
+@pytest.mark.parametrize(
+    ("join", "expected"),
+    [
+        # cle P1/A en double : 4 lignes comme Qlik ; cle vide : Taille NULL
+        (
+            "LEFT JOIN (V) LOAD Site, Produit, If(Montant > 100, 'G', 'P') AS T",
+            [
+                (None, "C", 200, None),
+                ("P1", "A", 50, "G"),
+                ("P1", "A", 50, "P"),
+                ("P1", "A", 150, "G"),
+                ("P1", "A", 150, "P"),
+                ("P2", "B", 150, "G"),
+                ("P3", "D", 40, "P"),
+            ],
+        ),
+        # WHERE du LOAD joint : P3 ne trouve rien, P1/A seulement 150
+        (
+            "LEFT JOIN (V) LOAD Site, Produit, Montant * 2 AS T",
+            None,
+        ),
+        (
+            "INNER JOIN (V) LOAD DISTINCT Site, Produit, Upper(Produit) AS T",
+            [
+                ("P1", "A", 50, "A"),
+                ("P1", "A", 150, "A"),
+                ("P2", "B", 150, "B"),
+                ("P3", "D", 40, "D"),
+            ],
+        ),
+    ],
+)
+def test_self_join_reads_the_table_once(
+    project: Project, join: str, expected: list[tuple] | None
+) -> None:
+    """JOIN (V) LOAD ... RESIDENT V : V n'est lue qu'une fois (fenetre sur la
+    cle), sans perdre ce que donne Qlik : cle en double, cle vide, WHERE,
+    DISTINCT, INNER."""
+    where = " WHERE Montant > 60" if expected is None else ""
+    (project / "script_qvd/auto.qvs").write_text(
+        SELF_SRC + f"{join} RESIDENT V{where};\nSTORE V INTO [lib://o/v.qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    project.run("prepare.py", "script_qvd/auto.qvs")
+    work = project / "work/auto"
+    sql = next(work.glob("*/query.sql")).read_text(encoding="utf-8")
+    code = "\n".join(x for x in sql.splitlines() if not x.startswith("--"))
+    assert " JOIN " not in code and "v_1 a" not in code
+    assert "OVER (PARTITION BY Site, Produit)" in sql
+    assert ("LATERAL VIEW OUTER" in sql) == join.startswith("LEFT")
+    rows = run_sections(work)["V"]
+    if expected is None:
+        # Qlik : P1/A ne trouve que la ligne a 150 (300), P2 300, P3 et la
+        # cle vide rien
+        expected = [
+            (None, "C", 200, None),
+            ("P1", "A", 50, 300),
+            ("P1", "A", 150, 300),
+            ("P2", "B", 150, 300),
+            ("P3", "D", 40, None),
+        ]
+    assert rows == sorted(expected, key=str)
