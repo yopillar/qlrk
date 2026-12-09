@@ -3200,8 +3200,6 @@ class SectionTranslator:
         self.autogen_bottom, self.autogen_field = None, None
         if not segs and sql_text is None:
             raise Untranslatable("LOAD non reconnu")
-        if self.self_join(inst, segs, line):
-            return
         if not segs:  # "T: SQL SELECT ... ;" sans LOAD
             src, cols = self.sql_select(inst, sql_text or "")
             segs_sql = [(f"SELECT * FROM {src}", cols)]
@@ -3244,115 +3242,6 @@ class SectionTranslator:
             self.concat(target, tmp, columns, line, any(sg.distinct for sg in segs))
         else:
             self.add(target, sql, f"l.{line} : {kind}", columns)
-
-    def self_join(self, inst: Inst, segs: list[Segment], line: int) -> bool:
-        """LEFT/INNER JOIN (T) LOAD cles, nouveaux champs RESIDENT T : la
-        table se joint a elle-meme, souvent juste pour ajouter un champ.
-
-        Une vraie jointure relit deux fois tout ce qui precede T, et chaque
-        jointure de ce genre double encore le travail. On lit donc T une
-        seule fois : une fenetre sur la cle ramasse les nouveaux champs des
-        lignes de meme cle, puis inline() en fait des lignes. Le resultat
-        est celui de Qlik : une cle en double multiplie les lignes, une cle
-        vide ne trouve rien, le WHERE et le DISTINCT du LOAD sont gardes.
-
-        Returns:
-            True si l'instruction est traduite ici ; sinon la jointure
-            classique s'en charge.
-        """
-        target = inst.target
-        how = next(
-            (x.split(":")[1] for x in inst.constructs if x.startswith("join:")), ""
-        )
-        if (
-            target is None
-            or "keep" in inst.constructs
-            or how not in ("left", "inner")
-            or len(segs) != 1
-            or "crosstable" in inst.constructs
-            or self.needs_order
-        ):
-            return False
-        seg = segs[0]
-        if (
-            seg.source is None
-            or seg.source[0] != "resident"
-            or seg.group_by
-            or seg.has_while
-            or seg.order_by
-            or any(e == "*" for e, _ in seg.fields)
-        ):
-            return False
-        text = " ".join(e for e, _ in seg.fields) + " " + (seg.where or "")
-        if re.search(r"\b(ApplyMap|Exists|Peek|Previous|NoOfRows)\s*\(", text, re.I):
-            return False
-        self.seed(target)
-        if target not in self.cur:
-            return False
-        left = self.cur[target]
-        left_cols = self.cols[left]
-        try:
-            src, _ = self.source_of(inst.resident or seg.source[1])
-        except Untranslatable:
-            return False
-        seeded = (
-            next(c for c in self.ctes if c.name == left).sql == f"SELECT * FROM {src}"
-        )
-        if left_cols is None or (src != left and not seeded):
-            return False
-        ectx = self.base_ectx()
-        keys: list[str] = []
-        added: list[tuple[str, str]] = []
-        try:
-            for e, alias in seg.fields:
-                name = (alias or e).strip('[]"')
-                if name in left_cols:
-                    # une cle doit etre le champ lui-meme, pas un calcul
-                    if e.strip('[]"') != name or name in keys:
-                        return False
-                    keys.append(name)
-                    continue
-                if alias is None or any(name == n for n, _ in added):
-                    return False
-                sql = expr(e, ectx)
-                if isinstance(sql, DateSql):
-                    kind = "timestamp" if isinstance(sql, TsSql) else "date"
-                else:
-                    kind = "double" if isinstance(sql, NumSql) else COMPUTED
-                self.derived_types[name] = kind
-                added.append((name, str(sql)))
-            where_sql = cond(seg.where, ectx) if seg.where else None
-        except Untranslatable:
-            return False
-        if not keys or not added:
-            return False
-        names = [n for n, _ in added]
-        # Les nouveaux champs vont dans une structure : collect_list ignore
-        # les NULL, une valeur NULL seule ferait perdre la ligne.
-        fields = ",\n".join(f"{sql_string(n)}, {v}" for n, v in added)
-        # Une cle vide (qui ne trouve rien dans Qlik) ou une ligne ecartee
-        # par le WHERE ne ramene rien.
-        keep = [f"{ident(k)} IS NOT NULL" for k in keys] + (
-            [where_sql] if where_sql else []
-        )
-        agg = "collect_set" if seg.distinct else "collect_list"
-        part = ", ".join(ident(k) for k in keys)
-        gen = "inline_outer" if how == "left" else "inline"
-        select = [ident(c) for c in left_cols] + [f"{gen}(__jointure)"]
-        sql = (
-            f"SELECT {', '.join(select)}\nFROM (\n"
-            f"  SELECT *,\n"
-            f"         {agg}(if({' AND '.join(keep)},\n"
-            + _indent(f"named_struct({fields}),\nNULL))", 9 + len(agg) + 4)
-            + f"\n           OVER (PARTITION BY {part}) AS __jointure\n"
-            f"  FROM {left}\n)"
-        )
-        comment = (
-            f"l.{line} : {self.describe(inst)} sur {', '.join(keys)}, "
-            "sans relire la table (fenetre sur la cle)"
-        )
-        self.add(target, sql, comment, left_cols + names)
-        return True
 
     def crosstable(
         self, inst: Inst, sql: str, columns: list[str] | None
@@ -3712,9 +3601,7 @@ class SectionTranslator:
         # la liste garde l'ordre attendu.
         star = re.search(
             r"(?:\bSELECT\s+(?:DISTINCT\s+)?|[\w`]\.|,\s*)\*(?=\s*(?:,|FROM\b|$))",
-            # le SELECT de tete seulement : une sous-requete en SELECT * ne
-            # change pas les colonnes produites
-            last.sql.split("\nFROM")[0],
+            last.sql,
             re.I | re.M,
         )
         exact = (
