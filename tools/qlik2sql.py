@@ -1482,6 +1482,42 @@ def translate_function(
     return sql
 
 
+# Colonne de travail d'une table jointe a elle-meme (voir self_join)
+JOINED = "valeurs_jointes"
+
+
+def _over(sql: str, part: str, where_sql: str | None) -> str | None:
+    """Met chaque agregat (sum, min, max, avg, count) d'une expression en
+    fenetre sur la cle ; avec un WHERE, l'agregat ne compte que les lignes
+    retenues.
+
+    Args:
+        sql: l'expression traduite.
+        part: les colonnes de la cle, pour PARTITION BY.
+        where_sql: la condition du WHERE, ou None.
+
+    Returns:
+        L'expression en fenetre, ou None si un agregat n'est pas reconnu.
+    """
+    out, pos = "", 0
+    for m in re.finditer(r"\b(sum|min|max|avg|count)\(", sql):
+        if m.start() < pos:
+            return None
+        end = _matching_paren(sql, m.end() - 1)
+        arg = sql[m.end() : end]
+        if re.search(r"\b(sum|min|max|avg|count)\(", arg) or arg.upper().startswith(
+            "DISTINCT"
+        ):
+            return None
+        if where_sql:
+            arg = f"if({where_sql}, {'1' if arg.strip() == '*' else arg}, NULL)"
+        out += sql[pos : m.start()] + f"{m.group(1)}({arg}) OVER (PARTITION BY {part})"
+        pos = end + 1
+    if not out:
+        return None
+    return out + sql[pos:]
+
+
 AGGREGATES = {
     "sum",
     "min",
@@ -3200,6 +3236,8 @@ class SectionTranslator:
         self.autogen_bottom, self.autogen_field = None, None
         if not segs and sql_text is None:
             raise Untranslatable("LOAD non reconnu")
+        if self.self_join(inst, segs, line):
+            return
         if not segs:  # "T: SQL SELECT ... ;" sans LOAD
             src, cols = self.sql_select(inst, sql_text or "")
             segs_sql = [(f"SELECT * FROM {src}", cols)]
@@ -3242,6 +3280,168 @@ class SectionTranslator:
             self.concat(target, tmp, columns, line, any(sg.distinct for sg in segs))
         else:
             self.add(target, sql, f"l.{line} : {kind}", columns)
+
+    def self_join(self, inst: Inst, segs: list[Segment], line: int) -> bool:
+        """JOIN (T) LOAD cles, nouveaux champs RESIDENT T : T jointe a
+        elle-meme pour lui ajouter des champs.
+
+        Une vraie jointure relit deux fois tout ce qui precede T, et chaque
+        jointure de ce genre double encore le travail. On lit donc T une
+        seule fois, avec une fenetre sur la cle, sans changer le resultat
+        de Qlik :
+        - GROUP BY sur la cle : sum(x) OVER (PARTITION BY cle) ;
+        - DISTINCT et champs calcules sur la cle seule : une colonne de plus ;
+        - sinon, les valeurs des lignes de meme cle remises en lignes (une
+          cle en double multiplie les lignes, comme dans Qlik).
+        Une cle vide ne trouve rien, comme dans Qlik.
+
+        Returns:
+            True si l'instruction est traduite ici ; sinon la jointure
+            classique s'en charge.
+        """
+        target = inst.target
+        how = next(
+            (x.split(":")[1] for x in inst.constructs if x.startswith("join:")), ""
+        )
+        if (
+            target is None
+            or "keep" in inst.constructs
+            or how not in ("left", "inner")
+            or len(segs) != 1
+            or "crosstable" in inst.constructs
+            or self.needs_order
+        ):
+            return False
+        seg = segs[0]
+        if (
+            seg.source is None
+            or seg.source[0] != "resident"
+            or seg.has_while
+            or seg.order_by
+            or any(e == "*" for e, _ in seg.fields)
+        ):
+            return False
+        text = " ".join(e for e, _ in seg.fields) + " " + (seg.where or "")
+        if re.search(r"\b(ApplyMap|Exists|Peek|Previous|NoOfRows)\s*\(", text, re.I):
+            return False
+        self.seed(target)
+        if target not in self.cur:
+            return False
+        left = self.cur[target]
+        left_cols = self.cols[left]
+        try:
+            src, _ = self.source_of(inst.resident or seg.source[1])
+        except Untranslatable:
+            return False
+        seeded = (
+            next(c for c in self.ctes if c.name == left).sql == f"SELECT * FROM {src}"
+        )
+        if left_cols is None or (src != left and not seeded):
+            return False
+        ectx = self.base_ectx()
+        keys: list[str] = []
+        added: list[tuple[str, str, str]] = []  # (nom, SQL, expression Qlik)
+        try:
+            for e, alias in seg.fields:
+                name = (alias or e).strip('[]"')
+                if name in left_cols:
+                    # une cle doit etre le champ lui-meme, pas un calcul
+                    if e.strip('[]"') != name or name in keys:
+                        return False
+                    keys.append(name)
+                    continue
+                if alias is None or any(name == n for n, _, _ in added):
+                    return False
+                sql = expr(e, ectx)
+                if isinstance(sql, DateSql):
+                    kind = "timestamp" if isinstance(sql, TsSql) else "date"
+                else:
+                    kind = "double" if isinstance(sql, NumSql) else COMPUTED
+                self.derived_types[name] = kind
+                added.append((name, str(sql), e))
+            where_sql = cond(seg.where, ectx) if seg.where else None
+        except Untranslatable:
+            return False
+        if not keys or not added:
+            return False
+        part = ", ".join(ident(k) for k in keys)
+        not_null = " AND ".join(f"{ident(k)} IS NOT NULL" for k in keys)
+        names = [n for n, _, _ in added]
+        cols = left_cols + names
+        what = f"l.{line} : {self.describe(inst)} sur {', '.join(keys)}, sans relire"
+        if seg.group_by:
+            # GROUP BY sur la cle : un agregat par cle, donc une fenetre
+            # simple. Seuls Sum, Min, Max, Avg, Count (sans DISTINCT) existent
+            # en fenetre.
+            if (
+                how != "left"
+                or sorted(g.strip('[]"') for g in seg.group_by) != sorted(keys)
+                or re.search(r"\bDISTINCT\b", text, re.I)
+            ):
+                return False
+            used = {m.lower() for m in re.findall(r"\b(\w+)\s*\(", text)} & AGGREGATES
+            if not used <= {"sum", "min", "max", "avg", "count"}:
+                return False
+            windowed = []
+            for name, sql, _ in added:
+                win = _over(sql, part, where_sql)
+                if win is None:
+                    return False
+                guard = not_null
+                if where_sql:
+                    # aucune ligne retenue pour la cle : Qlik ne trouve rien
+                    guard += f" AND count(if({where_sql}, 1, NULL)) OVER (PARTITION BY {part}) > 0"
+                windowed.append(f"CASE WHEN {guard} THEN {win} END AS {ident(name)}")
+            sql = "SELECT *,\n       " + ",\n       ".join(windowed) + f"\nFROM {left}"
+            self.add(target, sql, f"{what} (total par cle)", cols)
+            return True
+        others = [c for c in left_cols if c not in keys]
+        on_keys_only = not any(
+            re.search(rf"(?<![\w.]){re.escape(c)}(?!\w)", q)
+            for _, _, q in added
+            for c in others
+        )
+        if seg.distinct and on_keys_only and not where_sql:
+            # Champs calcules sur la cle seule, une ligne par cle : une
+            # colonne de plus
+            if how == "left":
+                plain = [
+                    f"CASE WHEN {not_null} THEN {v} END AS {ident(n)}"
+                    for n, v, _ in added
+                ]
+                sql = "SELECT *,\n       " + ",\n       ".join(plain) + f"\nFROM {left}"
+            else:
+                plain = [f"{v} AS {ident(n)}" for n, v, _ in added]
+                sql = (
+                    "SELECT *,\n       "
+                    + ",\n       ".join(plain)
+                    + f"\nFROM {left}\nWHERE {not_null}"
+                )
+            self.add(target, sql, f"{what} (champs de la cle)", cols)
+            return True
+        # Cas general : pour chaque ligne, les valeurs des lignes de meme
+        # cle (ce que la jointure trouverait), remises en lignes par
+        # inline_outer. Elles vont dans une structure : collect_list ignore
+        # les NULL, une valeur NULL seule ferait perdre la ligne.
+        fields = ",\n".join(f"{sql_string(n)}, {v}" for n, v, _ in added)
+        keep = [not_null] + ([where_sql] if where_sql else [])
+        agg = "collect_set" if seg.distinct else "collect_list"
+        gen = "inline_outer" if how == "left" else "inline"
+        select = [ident(c) for c in left_cols] + [f"{gen}({JOINED})"]
+        sql = (
+            f"SELECT {', '.join(select)}\nFROM (\n"
+            f"  SELECT *,\n"
+            f"         {agg}(if({' AND '.join(keep)},\n"
+            + _indent(f"named_struct({fields}),\nNULL))", 9 + len(agg) + 4)
+            + f"\n           OVER (PARTITION BY {part}) AS {JOINED}\n"
+            f"  FROM {left}\n)"
+        )
+        comment = (
+            f"{what} : {JOINED} = les valeurs des lignes de meme cle, "
+            "remises en lignes (une cle en double multiplie les lignes, comme Qlik)"
+        )
+        self.add(target, sql, comment, cols)
+        return True
 
     def crosstable(
         self, inst: Inst, sql: str, columns: list[str] | None

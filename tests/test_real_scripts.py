@@ -1179,3 +1179,100 @@ def test_load_distinct_like_qlik(project: Project, load: str, expected: int) -> 
     project.run("prepare.py", "script_qvd/d.qvs")
     rows = run_sections(project / "work/d")["T"]
     assert len(rows) == expected, rows
+
+
+# Site X devient NULL : une vraie cle vide (un vide d'INLINE est '', qui se
+# joint comme une valeur). P1/A est en double.
+SELF_SRC = (
+    "V:\nLOAD If(Site = 'X', Null(), Site) AS Site, Produit, Montant INLINE [\n"
+    "Site, Produit, Montant\nP1, A, 50\nP1, A, 150\nP2, B, 150\nX, C, 200\n"
+    "P3, D, 40\n];\n"
+)
+SELF_VALUES = (
+    "SELECT * FROM VALUES ('P1', 'A', 50), ('P1', 'A', 150), ('P2', 'B', 150), "
+    "(NULL, 'C', 200), ('P3', 'D', 40) AS s(Site, Produit, Montant)"
+)
+
+
+@pytest.mark.spark
+@pytest.mark.parametrize(
+    ("qlik", "right", "how", "keys", "form"),
+    [
+        (
+            "LEFT JOIN (V) LOAD Site, Sum(Montant) AS T RESIDENT V GROUP BY Site",
+            "SELECT Site, sum(Montant) AS T FROM s GROUP BY Site",
+            "LEFT",
+            ["Site"],
+            "sum(Montant) OVER (PARTITION BY Site)",
+        ),
+        (
+            "LEFT JOIN (V) LOAD Site, Count(Montant) AS T RESIDENT V "
+            "WHERE Montant > 100 GROUP BY Site",
+            "SELECT Site, count(Montant) AS T FROM s WHERE Montant > 100 GROUP BY Site",
+            "LEFT",
+            ["Site"],
+            "OVER (PARTITION BY Site) > 0",
+        ),
+        (
+            "LEFT JOIN (V) LOAD DISTINCT Produit, Upper(Produit) AS T RESIDENT V",
+            "SELECT DISTINCT Produit, upper(Produit) AS T FROM s",
+            "LEFT",
+            ["Produit"],
+            "upper(Produit)",
+        ),
+        (
+            "INNER JOIN (V) LOAD DISTINCT Site, Lower(Site) AS T RESIDENT V",
+            "SELECT DISTINCT Site, lower(Site) AS T FROM s",
+            "INNER",
+            ["Site"],
+            "WHERE Site IS NOT NULL",
+        ),
+        (
+            "LEFT JOIN (V) LOAD Site, Produit, If(Montant > 100, 'G') AS T RESIDENT V",
+            "SELECT Site, Produit, CASE WHEN Montant > 100 THEN 'G' END AS T FROM s",
+            "LEFT",
+            ["Site", "Produit"],
+            "inline_outer(valeurs_jointes)",
+        ),
+        (
+            "LEFT JOIN (V) LOAD Site, Produit, Montant * 2 AS T RESIDENT V "
+            "WHERE Montant > 60",
+            "SELECT Site, Produit, Montant * 2 AS T FROM s WHERE Montant > 60",
+            "LEFT",
+            ["Site", "Produit"],
+            "inline_outer(valeurs_jointes)",
+        ),
+        (
+            "INNER JOIN (V) LOAD DISTINCT Site, Produit, "
+            "If(Montant > 100, 'G', 'P') AS T RESIDENT V",
+            "SELECT DISTINCT Site, Produit, "
+            "CASE WHEN Montant > 100 THEN 'G' ELSE 'P' END AS T FROM s",
+            "INNER",
+            ["Site", "Produit"],
+            "collect_set(",
+        ),
+    ],
+)
+def test_self_join_reads_the_table_once(
+    project: Project, qlik: str, right: str, how: str, keys: list[str], form: str
+) -> None:
+    """JOIN (V) LOAD ... RESIDENT V : V n'est lue qu'une fois (fenetre sur la
+    cle) et le resultat est celui de la vraie jointure : cle en double, cle
+    vide, WHERE, DISTINCT, INNER, valeur NULL."""
+    from check import get_parser
+
+    (project / "script_qvd/auto.qvs").write_text(
+        SELF_SRC + f"{qlik};\nSTORE V INTO [lib://o/v.qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    project.run("prepare.py", "script_qvd/auto.qvs")
+    work = project / "work/auto"
+    sql = next(work.glob("*/query.sql")).read_text(encoding="utf-8")
+    code = "\n".join(x for x in sql.splitlines() if not x.startswith("--"))
+    assert " JOIN " not in code and form in code
+    spark = get_parser().spark
+    spark.sql(SELF_VALUES).createOrReplaceTempView("s")
+    on = " AND ".join(f"a.{k} = b.{k}" for k in keys)
+    ref = spark.sql(f"SELECT a.*, b.T FROM s a {how} JOIN ({right}) b ON {on}")
+    expected = sorted((tuple(r) for r in ref.collect()), key=str)
+    assert run_sections(work)["V"] == expected
