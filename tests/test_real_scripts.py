@@ -1343,3 +1343,21 @@ def test_quoted_inline_mapping_and_date_display(project: Project) -> None:
     assert [r[:2] for r in rows] == [("I", "Interne"), ("X", "l'autre"), ("Z", "?")]
     jour, lendemain = rows[0][2], rows[0][3]
     assert str(jour) == "2024-03-01" and str(lendemain) == "2024-03-02 18:30:00"
+
+
+def test_join_without_common_field_is_reported(project: Project) -> None:
+    """JOIN sans champ de meme nom : produit cartesien comme Qlik, mais
+    signale dans le rapport, avec les noms qui ne different que par la
+    casse (Site / site : Qlik ne les joint pas)."""
+    (project / "script_qvd/x.qvs").write_text(
+        "V:\nLOAD * INLINE [\nSite, Montant\nP1, 10\n];\n"
+        "LEFT JOIN (V) LOAD Site AS site, 1 AS Flag RESIDENT V;\n"
+        "STORE V INTO [lib://o/v.qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    project.run("prepare.py", "script_qvd/x.qvs")
+    work = project / "work/x"
+    sql = next(work.glob("*/query.sql")).read_text(encoding="utf-8")
+    assert "CROSS JOIN" in sql
+    notes = json.dumps(json.loads((work / "manifest.json").read_text(encoding="utf-8")))
+    assert "aucun champ de meme nom" in notes and "Site / site" in notes

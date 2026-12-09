@@ -3643,6 +3643,23 @@ class SectionTranslator:
                 f"l.{line} : {kind} SANS champ commun : produit "
                 "cartesien, comme dans Qlik"
             )
+            # Qlik distingue la casse des noms de champs : Site et site ne
+            # se joignent pas. Souvent une faute de frappe, a signaler.
+            lower = {c.lower(): c for c in left_cols}
+            near = [
+                f"{lower[c.lower()]} / {c}" for c in right_cols if c.lower() in lower
+            ]
+            inst.warnings.append(
+                f"{kind} : aucun champ de meme nom des deux cotes, produit "
+                f"cartesien (comme dans Qlik). Champs de {self.ctx.table_name(target)} : "
+                f"{', '.join(left_cols)} ; champs joints : {', '.join(right_cols)}"
+                + (
+                    f". Noms qui ne different que par la casse (Qlik ne les "
+                    f"joint pas) : {', '.join(near)}"
+                    if near
+                    else ""
+                )
+            )
         self.add(target, sql, comment, cols)
 
     def keep(
