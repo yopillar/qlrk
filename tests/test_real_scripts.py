@@ -1345,19 +1345,26 @@ def test_quoted_inline_mapping_and_date_display(project: Project) -> None:
     assert str(jour) == "2024-03-01" and str(lendemain) == "2024-03-02 18:30:00"
 
 
-def test_join_without_common_field_is_reported(project: Project) -> None:
-    """JOIN sans champ de meme nom : produit cartesien comme Qlik, mais
-    signale dans le rapport, avec les noms qui ne different que par la
-    casse (Site / site : Qlik ne les joint pas)."""
+@pytest.mark.spark
+def test_join_keys_ignore_case_and_no_common_field_is_reported(
+    project: Project,
+) -> None:
+    """Site et site : la jointure se fait sur eux (chaque cote avec son nom,
+    valide en Spark sensible a la casse) et le rapport signale la difference. Sans aucun champ commun : produit
+    cartesien comme Qlik, signale aussi."""
     (project / "script_qvd/x.qvs").write_text(
         "V:\nLOAD * INLINE [\nSite, Montant\nP1, 10\n];\n"
         "LEFT JOIN (V) LOAD Site AS site, 1 AS Flag RESIDENT V;\n"
+        "LEFT JOIN (V) LOAD 2 AS Autre AUTOGENERATE 1;\n"
         "STORE V INTO [lib://o/v.qvd] (qvd);\n",
         encoding="utf-8",
     )
     project.run("prepare.py", "script_qvd/x.qvs")
     work = project / "work/x"
     sql = next(work.glob("*/query.sql")).read_text(encoding="utf-8")
-    assert "CROSS JOIN" in sql
+    assert "ON a.Site = b.site" in sql and sql.count("CROSS JOIN") == 1
     notes = json.dumps(json.loads((work / "manifest.json").read_text(encoding="utf-8")))
-    assert "aucun champ de meme nom" in notes and "Site / site" in notes
+    assert "Site / site, noms de casse differente" in notes
+    assert "aucun champ de meme nom" in notes
+    # Spark sensible a la casse, comme le socle le regle : la requete passe
+    assert run_sections(work)["V"] == [("P1", 10, 1, 2)]

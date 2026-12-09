@@ -2109,6 +2109,25 @@ def find_keywords(text: str, words: tuple[str, ...]) -> list[tuple[int, str]]:
     return found
 
 
+def common_keys(left: list[str], right: list[str]) -> list[tuple[str, str]]:
+    """Champs communs a deux tables, cle implicite d'un JOIN ou d'un KEEP :
+    (nom a gauche, nom a droite). Qlik joint sur les champs de meme nom,
+    casse comprise. Une difference de casse vient le plus souvent du schema
+    connu du kit (SQL SELECT en majuscules, en-tete de fichier) plutot que
+    du script : on joint quand meme, chaque cote avec son nom exact (valide
+    meme avec spark.sql.caseSensitive), et le rapport le signale.
+
+    Args:
+        left: les colonnes de la table de gauche.
+        right: les colonnes de la table jointe.
+
+    Returns:
+        Les paires de noms, dans l'ordre des colonnes jointes.
+    """
+    by_lower = {c.lower(): c for c in left}
+    return [(by_lower[c.lower()], c) for c in right if c.lower() in by_lower]
+
+
 def display_date(qlik: str, sql: str) -> str:
     """Champ qui n'est que Date(x) : ce que Qlik affiche et exporte, le jour
     sans l'heure. Ailleurs, Date() garde la valeur entiere.
@@ -3607,14 +3626,16 @@ class SectionTranslator:
             raise Untranslatable(
                 "JOIN : colonnes d'une des tables inconnues, cle implicite incalculable"
             )
-        keys = [c for c in right_cols if c in left_cols]
+        pairs = common_keys(left_cols, right_cols)
+        keys = [lk for lk, _ in pairs]
+        joined = {rk for _, rk in pairs}
         sql_how = {
             "outer": "FULL OUTER JOIN",
             "left": "LEFT JOIN",
             "right": "RIGHT JOIN",
             "inner": "INNER JOIN",
         }[how]
-        added = [f"b.{ident(c)}" for c in right_cols if c not in keys]
+        added = [f"b.{ident(c)}" for c in right_cols if c not in joined]
         if how in ("left", "inner"):
             # "a.*" : les colonnes de gauche, dans leur ordre, puis les
             # nouvelles. Ca evite de relister toute la table a chaque
@@ -3622,43 +3643,41 @@ class SectionTranslator:
             # enrichies.
             select = ["a.*"] + added
         else:
+            right_of = dict(pairs)
             select = [
-                f"COALESCE(a.{ident(c)}, b.{ident(c)}) AS {ident(c)}"
-                if c in keys
+                f"COALESCE(a.{ident(c)}, b.{ident(right_of[c])}) AS {ident(c)}"
+                if c in right_of
                 else f"a.{ident(c)}"
                 for c in left_cols
             ]
             select += added
-        cols = left_cols + [c for c in right_cols if c not in keys]
-        if keys:
-            on = " AND ".join(f"a.{ident(k)} = b.{ident(k)}" for k in keys)
+        cols = left_cols + [c for c in right_cols if c not in joined]
+        name = self.ctx.table_name(target)
+        if pairs:
+            on = " AND ".join(f"a.{ident(lk)} = b.{ident(rk)}" for lk, rk in pairs)
             sql = (
                 f"SELECT {', '.join(select)}\nFROM {left} a\n{sql_how} "
                 f"{right} b ON {on}"
             )
             comment = f"l.{line} : {kind} sur {', '.join(keys)}"
+            case = [f"{lk} / {rk}" for lk, rk in pairs if lk != rk]
+            if case:
+                inst.warnings.append(
+                    f"{kind} : jointure sur {', '.join(case)}, noms de casse "
+                    "differente. Qlik ne joint que des noms identiques : si le "
+                    "script les ecrit vraiment ainsi, Qlik fait un produit "
+                    "cartesien ; sinon corriger le nom dans le schema"
+                )
         else:
             sql = f"SELECT {', '.join(select)}\nFROM {left} a\nCROSS JOIN {right} b"
             comment = (
                 f"l.{line} : {kind} SANS champ commun : produit "
                 "cartesien, comme dans Qlik"
             )
-            # Qlik distingue la casse des noms de champs : Site et site ne
-            # se joignent pas. Souvent une faute de frappe, a signaler.
-            lower = {c.lower(): c for c in left_cols}
-            near = [
-                f"{lower[c.lower()]} / {c}" for c in right_cols if c.lower() in lower
-            ]
             inst.warnings.append(
                 f"{kind} : aucun champ de meme nom des deux cotes, produit "
-                f"cartesien (comme dans Qlik). Champs de {self.ctx.table_name(target)} : "
+                f"cartesien (comme dans Qlik). Champs de {name} : "
                 f"{', '.join(left_cols)} ; champs joints : {', '.join(right_cols)}"
-                + (
-                    f". Noms qui ne different que par la casse (Qlik ne les "
-                    f"joint pas) : {', '.join(near)}"
-                    if near
-                    else ""
-                )
             )
         self.add(target, sql, comment, cols)
 
@@ -3699,10 +3718,12 @@ class SectionTranslator:
             )
         if other_cols is None or right_cols is None:
             raise Untranslatable("KEEP : colonnes inconnues, cle incalculable")
-        keys = [c for c in right_cols if c in other_cols]
+        pairs = common_keys(right_cols, other_cols)
+        keys = [k for k, _ in pairs]
         if not keys:
             raise Untranslatable("KEEP sans champ commun")
-        on = " AND ".join(f"x.{ident(k)} = y.{ident(k)}" for k in keys)
+        on = " AND ".join(f"x.{ident(k)} = y.{ident(o)}" for k, o in pairs)
+        back = " AND ".join(f"x.{ident(o)} = y.{ident(k)}" for k, o in pairs)
         kl = ", ".join(keys)
         # la table chargee par le KEEP est filtree sur l'autre (LEFT, INNER)
         if how in ("left", "inner"):
@@ -3725,7 +3746,7 @@ class SectionTranslator:
             self.add(
                 other,
                 f"SELECT x.* FROM {other_src} x\nLEFT SEMI JOIN "
-                f"{self.cur[target]} y ON {on}",
+                f"{self.cur[target]} y ON {back}",
                 f"l.{line} : {how.upper()} KEEP : {other_name} filtree sur {kl}",
                 other_cols,
             )
