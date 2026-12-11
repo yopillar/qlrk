@@ -2,6 +2,7 @@
 
 import datetime
 import json
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -1393,7 +1394,11 @@ def test_layout_columns_cases_drop_and_days(project: Project) -> None:
     w = next(work.glob("*_w/query.sql")).read_text(encoding="utf-8")
     assert "         END\n         + CASE\n             WHEN" in v
     assert "SELECT a.C,\n       a.Score,\n       a.Lendemain,\n       b.Lib\nFROM" in v
-    assert "a.*" not in v and "DROP FIELD M" in v and "+ INTERVAL 1 DAYS" in v
+    assert "a.*" not in v and "+ INTERVAL 1 DAYS" in v
+    # le DROP replie garde sa ligne de commentaire : le controle l'exige
+    assert re.search(r"\n-- l\.\d+ : DROP FIELD M\nSELECT a\.C,", v)
+    res = project.run("check.py", "work/forme", "--parse", check=False)
+    assert "sans commentaire" not in res.stdout, res.stdout
     # W : ni SELECT *, ni CTE qui ne fait que recopier V
     assert "*" not in w and "WITH" not in w
     assert w.rstrip().endswith("SELECT C,\n       Score,\n       Lendemain\nFROM V")

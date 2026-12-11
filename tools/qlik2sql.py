@@ -3917,7 +3917,9 @@ class SectionTranslator:
             if last is not None and folded is not None:
                 last.sql = folded
                 last.columns = keep
-                last.comment += f", puis DROP FIELD {', '.join(inst.fields)} (l.{line})"
+                # une ligne de commentaire par instruction : le controle
+                # verifie que chacune est citee en "-- l.<n>"
+                last.comment += f"\n-- l.{line} : DROP FIELD {', '.join(inst.fields)}"
                 self.cols[prev] = keep
                 continue
             self.add(
