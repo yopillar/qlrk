@@ -2550,7 +2550,9 @@ class SectionTranslator:
                 "le script (creee dynamiquement ou dans un "
                 "include ?)"
             )
-        return view, self.ctx.graph_schema(table)
+        # colonnes deduites du script, sinon celles que la traduction de la
+        # table a produites (un LOAD *, x FROM fichier n'est connu que la)
+        return view, self.ctx.graph_schema(table) or self.ctx.table_columns(table)
 
     # -- instructions
     def translate(self, inst: Inst, text: str) -> None:
@@ -3768,7 +3770,10 @@ class SectionTranslator:
             view = self.ctx.table_view(other_key)
             if view is None:
                 raise Untranslatable(f"KEEP ({other_name}) : table introuvable")
-            other_src, other_cols = view, self.ctx.graph_schema(other_key)
+            other_src, other_cols = (
+                view,
+                self.ctx.graph_schema(other_key) or self.ctx.table_columns(other_key),
+            )
         else:
             raise Untranslatable(
                 f"{how.upper()} KEEP sur une table d'une autre section"
@@ -4367,13 +4372,28 @@ def _format_cases(sql: str) -> str:
     """Un CASE par ligne de WHEN : CASE, puis chaque WHEN et le ELSE sur sa
     ligne, puis END, aligne sur CASE. Deux CASE relies par un operateur
     (CASE ... END + CASE ...) vont l'un sous l'autre."""
-    spans = _case_spans(sql)
-    for (s1, e1, _), (s2, _, _) in reversed(list(zip(spans, spans[1:]))):
-        between = sql[e1:s2]
-        if s2 < e1 or not re.fullmatch(r" *(\+|-|\*|/|\|\||AND|OR) *", between, re.I):
-            continue
-        base = " " * (s1 - (sql.rfind("\n", 0, s1) + 1))
-        sql = sql[:e1] + "\n" + base + between.strip() + " " + sql[s2:]
+    op = re.compile(r" *(\+|-|\*|/|\|\||AND|OR) *", re.I)
+    while True:
+        # une paire a la fois, positions recalculees apres chaque coupure ;
+        # une paire coupee ne correspond plus (saut de ligne entre les deux)
+        spans = _case_spans(sql)
+        pairs = [
+            (s1, e1, s2)
+            for (s1, e1, _), (s2, _, _) in zip(spans, spans[1:])
+            if s2 >= e1 and op.fullmatch(sql[e1:s2])
+        ]
+        if not pairs:
+            break
+        s1, e1, s2 = pairs[0]
+        line_start = sql.rfind("\n", 0, s1) + 1
+        before = sql[line_start:s1]
+        # CASE deja place apres son operateur (+ CASE) : le suivant s'aligne
+        # sur l'operateur, pas sur le CASE
+        if re.fullmatch(r" *(\+|-|\*|/|\|\||AND|OR) ", before, re.I):
+            base = " " * (len(before) - len(before.lstrip()))
+        else:
+            base = " " * len(before)
+        sql = sql[:e1] + "\n" + base + sql[e1:s2].strip() + " " + sql[s2:]
     for start, end, clauses in reversed(_case_spans(sql)):
         if not clauses:
             continue

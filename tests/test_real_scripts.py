@@ -1406,3 +1406,31 @@ def test_layout_columns_cases_drop_and_days(project: Project) -> None:
     day = datetime.date(2024, 3, 2)
     assert tables["V"] == [("a", 2, day, "A"), ("b", 0, day, None)]
     assert tables["W"] == [("a", 2, day), ("b", 0, day)]
+
+
+def test_case_chain_aligned_and_drop_on_load_star_of_file(project: Project) -> None:
+    """Quatre CASE additionnes : tous alignes sous le premier. DROP FIELD
+    sur une table d'une autre section faite de LOAD *, x FROM fichier : ses
+    colonnes viennent de sa traduction, plus de trou pour le modele."""
+    (project / "script_qvd/suite.qvs").write_text(
+        "A:\nLOAD Site, If(Montant > 100, 1, 0) + If(Produit = 'A', 1, 0)"
+        " + If(Site = 'P1', 1, 0) + If(Montant > 10, 1, 0) AS Score\n"
+        "FROM [lib://data/ventes.csv] (txt, utf8, embedded labels, delimiter is ',');\n"
+        "STORE A INTO [lib://o/a.qvd] (qvd);\n"
+        "D:\nLOAD *, Montant * 2 AS M2 FROM [lib://data/ventes.csv] "
+        "(txt, utf8, embedded labels, delimiter is ',');\n"
+        "STORE D INTO [lib://o/d.qvd] (qvd);\n"
+        "E:\nNoConcatenate LOAD * RESIDENT D;\nDROP FIELD M2 FROM E;\n"
+        "STORE E INTO [lib://o/e.qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    project.run("prepare.py", "script_qvd/suite.qvs")
+    work = project / "work/suite"
+    a = next(work.glob("*_a/query.sql")).read_text(encoding="utf-8")
+    assert a.count("\n       + CASE\n           WHEN") == 3
+    assert "\n         END\n       + CASE" in a
+    e = next(work.glob("*_e/query.sql")).read_text(encoding="utf-8")
+    assert "TODO(model)" not in e
+    assert e.rstrip().endswith("SELECT Site,\n       Produit,\n       Montant\nFROM D")
+    res = project.run("check.py", "work/suite", "--parse", check=False)
+    assert "ERREUR" not in res.stdout, res.stdout
