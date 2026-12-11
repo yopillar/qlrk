@@ -1,5 +1,6 @@
 """Cas releves en traduisant de vrais scripts Qlik, plus ou moins bien ecrits."""
 
+import datetime
 import json
 import tempfile
 from pathlib import Path
@@ -1368,3 +1369,35 @@ def test_join_keys_ignore_case_and_no_common_field_is_reported(
     assert "aucun champ de meme nom" in notes
     # Spark sensible a la casse, comme le socle le regle : la requete passe
     assert run_sections(work)["V"] == [("P1", 10, 1, 2)]
+
+
+@pytest.mark.spark
+def test_layout_columns_cases_drop_and_days(project: Project) -> None:
+    """Une colonne par ligne ; CASE + CASE l'un sous l'autre ; jointure aux
+    colonnes listees avec l'alias de leur table ; DROP qui retire les
+    colonnes de la CTE precedente ; LOAD * aux colonnes connues listees ;
+    jours entiers ajoutes en INTERVAL, date ou horodatage. Memes lignes."""
+    (project / "script_qvd/forme.qvs").write_text(
+        "V:\nLOAD C, M, If(M > 1, 1, 0) + If(C = 'a', 1, 0) AS Score,\n"
+        "  MakeDate(2024, 3, 1) + 1 AS Lendemain\n"
+        "INLINE [\nC, M\na, 2\nb, 1\n];\n"
+        "LEFT JOIN (V) LOAD C, Lib INLINE [\nC, Lib\na, A\n];\n"
+        "DROP FIELD M FROM V;\nSTORE V INTO [lib://o/v.qvd] (qvd);\n"
+        "W:\nNoConcatenate LOAD * RESIDENT V;\nDROP FIELD Lib FROM W;\n"
+        "STORE W INTO [lib://o/w.qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    project.run("prepare.py", "script_qvd/forme.qvs")
+    work = project / "work/forme"
+    v = next(work.glob("*_v/query.sql")).read_text(encoding="utf-8")
+    w = next(work.glob("*_w/query.sql")).read_text(encoding="utf-8")
+    assert "         END\n         + CASE\n             WHEN" in v
+    assert "SELECT a.C,\n       a.Score,\n       a.Lendemain,\n       b.Lib\nFROM" in v
+    assert "a.*" not in v and "DROP FIELD M" in v and "+ INTERVAL 1 DAYS" in v
+    # W : ni SELECT *, ni CTE qui ne fait que recopier V
+    assert "*" not in w and "WITH" not in w
+    assert w.rstrip().endswith("SELECT C,\n       Score,\n       Lendemain\nFROM V")
+    tables = run_sections(work)
+    day = datetime.date(2024, 3, 2)
+    assert tables["V"] == [("a", 2, day, "A"), ("b", 0, day, None)]
+    assert tables["W"] == [("a", 2, day), ("b", 0, day)]

@@ -594,9 +594,11 @@ def shift_date(d: DateSql, op: str, n: str) -> str:
     const = (
         float(m.group(1)) / float(m.group(2) or 1) if m and m.group(2) != "0" else None
     )
+    if not isinstance(d, TsSql) and literal_int:
+        # meme ecriture que pour un horodatage ; une date reste une date
+        return DateSql(f"({d} {op} INTERVAL {str(n).strip()} DAYS)")
     if not isinstance(d, TsSql) and whole_days(n):
-        days = n if literal_int else f"CAST({as_value(n)} AS INT)"
-        return DateSql(f"({d} {op} {days})")
+        return DateSql(f"({d} {op} CAST({as_value(n)} AS INT))")
     ts = d if isinstance(d, TsSql) else f"CAST({d} AS TIMESTAMP)"
     if literal_int:
         return TsSql(f"({ts} {op} INTERVAL {str(n).strip()} DAYS)")
@@ -2109,6 +2111,57 @@ def find_keywords(text: str, words: tuple[str, ...]) -> list[tuple[int, str]]:
     return found
 
 
+def _select_list(sql: str) -> tuple[str, list[str], str] | None:
+    """Decoupe une requete simple en (SELECT, colonnes, reste a partir du
+    FROM). None si elle ne commence pas par SELECT ou n'a pas de FROM."""
+    m = re.match(r"SELECT\s+(DISTINCT\s+)?", sql, re.I)
+    if not m:
+        return None
+    depth_at = dict(_scan(sql))
+    for f in re.finditer(r"\sFROM\b", sql[m.end() :], re.I):
+        pos = m.end() + f.start()
+        if depth_at.get(pos, 0) == 0:
+            body = sql[m.end() : pos].strip()
+            return m.group(0), [x.strip() for x in split_top(body)], sql[pos:].lstrip()
+    return None
+
+
+def _item_name(item: str) -> str | None:
+    """Nom de la colonne produite par un element de SELECT (x AS nom,
+    a.nom, nom) ; None pour une etoile."""
+    m = re.search(r"\bAS\s+(`[^`]+`|\w+)\s*$", item, re.I)
+    name = m.group(1) if m else item.split(".")[-1].strip()
+    if name == "*":
+        return None
+    return name.strip("`")
+
+
+def drop_from_select(sql: str, dropped: set[str]) -> str | None:
+    """Retire des colonnes de la liste d'un SELECT, pour un DROP FIELD.
+
+    Args:
+        sql: la requete de la CTE.
+        dropped: les colonnes a retirer.
+
+    Returns:
+        La requete sans ces colonnes, ou None si elle ne s'y prete pas
+        (etoile, DISTINCT qui changerait de sens, UNION...).
+    """
+    parts = _select_list(sql)
+    if parts is None or "DISTINCT" in parts[0].upper():
+        return None
+    head, items, rest = parts
+    if re.search(r"\bUNION\b|\bLATERAL\b", rest, re.I):
+        return None
+    names = [_item_name(x) for x in items]
+    if None in names:
+        return None
+    keep = [x for x, n in zip(items, names) if n not in dropped]
+    if not keep or len(keep) == len(items):
+        return None
+    return "SELECT " + ",\n       ".join(keep) + "\n" + rest
+
+
 def common_keys(left: list[str], right: list[str]) -> list[tuple[str, str]]:
     """Champs communs a deux tables, cle implicite d'un JOIN ou d'un KEEP :
     (nom a gauche, nom a droite). Qlik joint sur les champs de meme nom,
@@ -2764,6 +2817,12 @@ class SectionTranslator:
             select.append(str(sql) if same else f"{sql} AS {ident(name)}")
             if out_cols is not None:
                 out_cols.append(name)
+        # Etoile aux colonnes connues : listees, plus lisible. Sauf si le
+        # modele doit completer ce LOAD : son prompt resterait enorme.
+        if src_cols and not any("TODO(model)" in str(x) for x in select):
+            star_at = [k for k, x in enumerate(select) if x in ("*", f"{q}.*")]
+            for k in reversed(star_at):
+                select[k : k + 1] = [f"{pre}{ident(c)}" for c in src_cols]
         where_sql = None
         if seg.where:
             ectx.in_where = self.in_where = True
@@ -3637,11 +3696,9 @@ class SectionTranslator:
         }[how]
         added = [f"b.{ident(c)}" for c in right_cols if c not in joined]
         if how in ("left", "inner"):
-            # "a.*" : les colonnes de gauche, dans leur ordre, puis les
-            # nouvelles. Ca evite de relister toute la table a chaque
-            # jointure, ce qui donnait des requetes enormes sur les tables tres
-            # enrichies.
-            select = ["a.*"] + added
+            # les colonnes de gauche, dans leur ordre, puis les nouvelles,
+            # chacune avec l'alias de sa table
+            select = [f"a.{ident(c)}" for c in left_cols] + added
         else:
             right_of = dict(pairs)
             select = [
@@ -3842,9 +3899,30 @@ class SectionTranslator:
             if known is None:
                 raise Untranslatable("DROP FIELD : colonnes inconnues")
             keep = [c for c in known if c not in inst.fields]
+            prev = self.cur[t]
+            last = next((c for c in self.ctes if c.name == prev), None)
+            # La CTE precedente n'est lue par personne d'autre : on lui retire
+            # les colonnes, plutot qu'une CTE de plus qui reliste le reste.
+            folded = (
+                drop_from_select(last.sql, set(known) - set(keep))
+                if last is not None
+                and not any(
+                    re.search(rf"\b{re.escape(prev)}\b", c.sql)
+                    for c in self.ctes
+                    if c is not last
+                )
+                and list(self.cur.values()).count(prev) == 1
+                else None
+            )
+            if last is not None and folded is not None:
+                last.sql = folded
+                last.columns = keep
+                last.comment += f", puis DROP FIELD {', '.join(inst.fields)} (l.{line})"
+                self.cols[prev] = keep
+                continue
             self.add(
                 t,
-                f"SELECT {', '.join(ident(c) for c in keep)} FROM {self.cur[t]}",
+                f"SELECT {', '.join(ident(c) for c in keep)}\nFROM {prev}",
                 f"l.{line} : DROP FIELD {', '.join(inst.fields)}",
                 keep,
             )
@@ -4285,7 +4363,15 @@ def _case_spans(sql: str) -> list[tuple[int, int, list[int]]]:
 
 def _format_cases(sql: str) -> str:
     """Un CASE par ligne de WHEN : CASE, puis chaque WHEN et le ELSE sur sa
-    ligne, puis END, aligne sur CASE."""
+    ligne, puis END, aligne sur CASE. Deux CASE relies par un operateur
+    (CASE ... END + CASE ...) vont l'un sous l'autre."""
+    spans = _case_spans(sql)
+    for (s1, e1, _), (s2, _, _) in reversed(list(zip(spans, spans[1:]))):
+        between = sql[e1:s2]
+        if s2 < e1 or not re.fullmatch(r" *(\+|-|\*|/|\|\||AND|OR) *", between, re.I):
+            continue
+        base = " " * (s1 - (sql.rfind("\n", 0, s1) + 1))
+        sql = sql[:e1] + "\n" + base + between.strip() + " " + sql[s2:]
     for start, end, clauses in reversed(_case_spans(sql)):
         if not clauses:
             continue
@@ -4387,10 +4473,36 @@ def _break_long_lines(sql: str, width: int = 88) -> str:
     return "\n".join(lines)
 
 
+def _one_column_per_line(sql: str) -> str:
+    """Un SELECT ecrit sur une ligne (SELECT a, b FROM t) : une colonne par
+    ligne, alignees, et le FROM sur sa propre ligne."""
+    out = []
+    for line in sql.split("\n"):
+        m = re.match(r"( *)(SELECT (?:DISTINCT )?)(.+)$", line)
+        if not m or line.rstrip().endswith(","):
+            out.append(line)
+            continue
+        indent, head, rest = m.groups()
+        parts = _select_list(head + rest)
+        # sans FROM sur la ligne, toute la suite est la liste des colonnes
+        items = [x.strip() for x in (split_top(rest) if parts is None else parts[1])]
+        tail = "" if parts is None else parts[2]
+        if len(items) < 2 or any(not x for x in items):
+            out.append(line)
+            continue
+        pad = "\n" + indent + " " * len(head)
+        text = indent + head + ("," + pad).join(items)
+        if tail:
+            text += "\n" + indent + tail
+        out.append(text)
+    return "\n".join(out)
+
+
 def pretty_sql(sql: str) -> str:
     """Mise en page lisible d'une requete : parentheses inutiles enlevees,
-    CASE sur plusieurs lignes, lignes trop longues coupees."""
-    return _break_long_lines(_format_cases(tidy_parens(sql)))
+    une colonne par ligne, CASE sur plusieurs lignes, lignes trop longues
+    coupees."""
+    return _break_long_lines(_format_cases(_one_column_per_line(tidy_parens(sql))))
 
 
 def _indent(text: str, n: int) -> str:
